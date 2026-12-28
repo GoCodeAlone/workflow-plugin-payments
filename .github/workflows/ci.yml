@@ -31,13 +31,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check wfctl pins and manifest preparation offline
+        run: bash scripts/goreleaser-prepare_test.sh
       - name: Fail fast if contract files are missing
         run: |
           for file in plugin.json plugin.contracts.json; do
             test -f "$file" || (echo "::error::$file not found" && exit 1)
           done
-      - uses: GoCodeAlone/setup-wfctl@bcd880980f5bbe8d192d0c20ff6279d25331f956
+      - name: Require the pinned Linux AMD64 target
+        run: |
+          if [[ "$RUNNER_OS/$RUNNER_ARCH" != Linux/X64 ]]; then
+            echo "::error::wfctl checksums require Linux/X64"
+            exit 1
+          fi
+      - name: Set up strict contract validator
+        uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
         with:
           version: ${{ env.WFCTL_VALIDATE_VERSION }}
+          install-dir: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_VALIDATE_VERSION }}
+          expected-sha256: 817521c665fd1e721f0e129df2aad6189da53c10dcd84b755f1c6430079a2974
+          use-cache: 'false'
+          skip-update: true
       - name: Validate plugin contracts
-        run: wfctl plugin validate --file plugin.json --strict-contracts
+        run: |
+          "${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_VALIDATE_VERSION }}/wfctl" plugin validate --file plugin.json --strict-contracts

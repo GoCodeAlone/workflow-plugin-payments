@@ -6,6 +6,13 @@ follow SemVer.
 
 ## [Unreleased]
 
+### Changed
+- CI and release jobs verify the SHA-256 of each pinned wfctl binary.
+  For local GoReleaser runs, set `WFCTL_PREPARE_BIN` to the absolute path of
+  the executable [wfctl v0.20.1 release file](https://github.com/GoCodeAlone/workflow/releases/tag/v0.20.1)
+  for Linux or macOS on amd64 or arm64. The preparation hook checks the file
+  before stamping `plugin.json`.
+
 ### Added
 - Verified banner in README — plugin confirmed used in production at buymywishlist.
 - CONTRIBUTING.md with local dev instructions and PR checklist.

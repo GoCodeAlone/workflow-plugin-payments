@@ -11,6 +11,11 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # The publish checks and the GoReleaser before hook use different CLI
+    # contracts. Keep their version and platform checksum pairs independent.
+    env:
+      WFCTL_PUBLISH_VERSION: v0.63.2
+      WFCTL_PREPARE_VERSION: v0.20.1
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,21 +29,38 @@ jobs:
       - name: Configure Go private modules
         run: git config --global url."https://${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
 
-      - name: Install wfctl v0.63.2
+      - name: Require the pinned Linux AMD64 target
         run: |
-          mkdir -p "${RUNNER_TEMP}/wfctl-bin"
-          curl -sSfL -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            -o "${RUNNER_TEMP}/wfctl-bin/wfctl" \
-            "https://github.com/GoCodeAlone/workflow/releases/download/v0.63.2/wfctl-linux-amd64"
-          chmod +x "${RUNNER_TEMP}/wfctl-bin/wfctl"
+          if [[ "$RUNNER_OS/$RUNNER_ARCH" != Linux/X64 ]]; then
+            echo "::error::wfctl checksums require Linux/X64"
+            exit 1
+          fi
+      - name: Set up publish contract validator
+        uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: ${{ env.WFCTL_PUBLISH_VERSION }}
+          install-dir: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PUBLISH_VERSION }}
+          expected-sha256: 046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0
+          use-cache: 'false'
+          skip-update: true
       - name: Validate plugin contract for publish (pre-build)
-        run: "${{ runner.temp }}/wfctl-bin/wfctl plugin validate-contract --for-publish --tag ${{ github.ref_name }} ."
+        run: |
+          "${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PUBLISH_VERSION }}/wfctl" plugin validate-contract --for-publish --tag "$GITHUB_REF_NAME" .
+      - name: Set up GoReleaser manifest validator
+        uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: ${{ env.WFCTL_PREPARE_VERSION }}
+          install-dir: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PREPARE_VERSION }}
+          expected-sha256: 6b2e95aad70f6acc9ed9feccde955a4496515c95a83a463f6546a015660bd8b4
+          use-cache: 'false'
+          skip-update: true
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           version: "~> v2"
           args: release --clean
         env:
+          WFCTL_PREPARE_BIN: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PREPARE_VERSION }}/wfctl
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GOPRIVATE: github.com/GoCodeAlone/*
           GONOSUMCHECK: github.com/GoCodeAlone/*
@@ -54,10 +76,10 @@ jobs:
             jq '.[] | {name, type, goos, goarch, path}' dist/artifacts.json
             exit 0
           fi
-          "${{ runner.temp }}/wfctl-bin/wfctl" plugin verify-capabilities --binary "$BIN" .
+          "${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PUBLISH_VERSION }}/wfctl" plugin verify-capabilities --binary "$BIN" .
       - name: Verify shipped plugin.json carries tag (post-build)
         run: |
-          "${{ runner.temp }}/wfctl-bin/wfctl" plugin validate-contract --for-publish --tag ${{ github.ref_name }} --release-dir . .
+          "${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PUBLISH_VERSION }}/wfctl" plugin validate-contract --for-publish --tag "$GITHUB_REF_NAME" --release-dir . .
       - name: Publish GitHub release
         if: ${{ success() }}
         env:

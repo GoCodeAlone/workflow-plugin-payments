@@ -29,15 +29,183 @@ jobs:
 
   plugin-contracts:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check wfctl pins and manifest preparation offline
+        run: bash scripts/goreleaser-prepare_test.sh
       - name: Fail fast if contract files are missing
         run: |
           for file in plugin.json plugin.contracts.json; do
             test -f "$file" || (echo "::error::$file not found" && exit 1)
           done
-      - uses: GoCodeAlone/setup-wfctl@bcd880980f5bbe8d192d0c20ff6279d25331f956
+      - name: Require the pinned Linux AMD64 target
+        run: |
+          if [[ "$RUNNER_OS/$RUNNER_ARCH" != Linux/X64 ]]; then
+            echo "::error::wfctl checksums require Linux/X64"
+            exit 1
+          fi
+      - name: Set up strict contract validator
+        uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
         with:
           version: ${{ env.WFCTL_VALIDATE_VERSION }}
+          install-dir: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_VALIDATE_VERSION }}
+          expected-sha256: 817521c665fd1e721f0e129df2aad6189da53c10dcd84b755f1c6430079a2974
+          use-cache: 'false'
+          skip-update: true
       - name: Validate plugin contracts
-        run: wfctl plugin validate --file plugin.json --strict-contracts
+        run: |
+          "${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_VALIDATE_VERSION }}/wfctl" plugin validate --file plugin.json --strict-contracts
+      # Actual release-tool qualification without a release event, credential,
+      # build, upload, or payment provider call. Keep the existing v0.51.2 lane.
+      - name: Set up actual release contract validator
+        uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: v0.63.2
+          install-dir: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-v0.63.2
+          expected-sha256: 046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0
+          use-cache: 'false'
+          skip-update: true
+          token: ''
+      - name: Set up actual legacy prepare validator
+        id: prepare_cli
+        uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: v0.20.1
+          install-dir: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-v0.20.1
+          expected-sha256: 6b2e95aad70f6acc9ed9feccde955a4496515c95a83a463f6546a015660bd8b4
+          use-cache: 'false'
+          skip-update: true
+          token: ''
+      - name: Qualify actual prepare hook (diagnostic only if legacy setup failed)
+        # A failed setup remains a failed job. Only a separately rehashed,
+        # already-installed exact binary can be diagnosed after that failure.
+        if: ${{ !cancelled() && (steps.prepare_cli.outcome == 'success' || steps.prepare_cli.outcome == 'failure') }}
+        env:
+          PUBLISH_BIN: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-v0.63.2/wfctl
+          PREPARE_BIN: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-v0.20.1/wfctl
+          PREPARE_SETUP_OUTCOME: ${{ steps.prepare_cli.outcome }}
+        run: |
+          env -i PATH=/usr/bin:/bin RUNNER_TEMP="$RUNNER_TEMP" PUBLISH_BIN="$PUBLISH_BIN" PREPARE_BIN="$PREPARE_BIN" PREPARE_SETUP_OUTCOME="$PREPARE_SETUP_OUTCOME" LC_ALL=C bash -s <<'QUALIFY'
+          set -euo pipefail
+          umask 077
+          [[ "$(uname -s)/$(uname -m)" = Linux/x86_64 ]]
+          [[ "$PREPARE_SETUP_OUTCOME" = success || "$PREPARE_SETUP_OUTCOME" = failure ]]
+          verify_file() {
+            local file=$1 size=$2 expected=$3 got
+            [[ "$file" == /* && -f "$file" && ! -L "$file" && -x "$file" ]]
+            [[ "$(wc -c <"$file")" == "$size" ]]
+            got=$(sha256sum <"$file")
+            [[ "${got%% *}" == "$expected" ]]
+          }
+          # Independent public release metadata: v0.63.2 asset 428416734
+          # (immutable release), v0.20.1 asset 406994954 (older release not
+          # immutable). Neither a release label nor PATH substitutes for bytes.
+          verify_file "$PUBLISH_BIN" 146250944 046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0
+          verify_file "$PREPARE_BIN" 229965696 6b2e95aad70f6acc9ed9feccde955a4496515c95a83a463f6546a015660bd8b4
+          scratch=$(mktemp -d "$RUNNER_TEMP/payments-prepare-qualification.XXXXXXXX")
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" TMPDIR="$scratch/tmp"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0
+          export WFCTL_NO_UPDATE_CHECK=1
+          work="$scratch/source"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$TMPDIR" "$work"
+          # Copy only tracked source at the actual ordinary CI HEAD; do not
+          # copy checkout credentials, .git state, untracked files or caches.
+          git ls-tree -r HEAD | awk '$1!="100644" && $1!="100755" {bad=1} END{exit bad}'
+          git archive --format=tar HEAD | tar -xf - -C "$work"
+          [[ -f "$work/plugin.json" && ! -L "$work/plugin.json" && ! -e "$work/plugin.json.orig" && ! -L "$work/plugin.json.orig" ]]
+          cmp plugin.json "$work/plugin.json"
+          cmp plugin.contracts.json "$work/plugin.contracts.json"
+          cmp scripts/goreleaser-prepare.sh "$work/scripts/goreleaser-prepare.sh"
+          cp "$work/plugin.json" "$scratch/plugin.before"
+          qualified=false
+          restore() {
+            local rc=$?
+            trap - EXIT
+            if [[ -f "$work/plugin.json" && ! -L "$work/plugin.json" ]] &&
+               cp -- "$scratch/plugin.before" "$work/plugin.json" &&
+               cmp -s "$scratch/plugin.before" "$work/plugin.json"; then
+              if [[ -e "$work/plugin.json.orig" || -L "$work/plugin.json.orig" ]]; then
+                if [[ -f "$work/plugin.json.orig" && ! -L "$work/plugin.json.orig" ]] &&
+                   cmp -s "$scratch/plugin.before" "$work/plugin.json.orig"; then
+                  rm -- "$work/plugin.json.orig" || rc=1
+                else
+                  rc=1
+                fi
+              fi
+              printf 'PAYMENTS_DISPOSABLE_MANIFEST_BYTES_RESTORED\n'
+            else
+              echo '::error::Disposable manifest restore failed' >&2
+              rc=1
+            fi
+            if [[ "$rc" == 0 && "$qualified" == true ]]; then
+              printf 'PAYMENTS_REAL_RELEASE_TOOLS_AND_SENTINEL_PREPARE_OBSERVED_NO_TAG_NO_RELEASE\n'
+            fi
+            exit "$rc"
+          }
+          trap restore EXIT
+          capture_version() {
+            local tool=$1 role=$2 status=0
+            # Preserve actual bounded bytes (hex avoids hiding newline/NUL or
+            # emitting terminal controls). The installer itself enforces
+            # its exact version-output policy; don't weaken that policy.
+            (ulimit -f 2; timeout --kill-after=5s 30s "$tool" version >"$scratch/$role.stdout" 2>"$scratch/$role.stderr") || status=$?
+            if [[ "$(wc -c <"$scratch/$role.stdout")" -gt 1024 || "$(wc -c <"$scratch/$role.stderr")" -gt 1024 ]]; then
+              printf '%s version capture exceeded 1024-byte stream bound\n' "$role" >&2
+              return 1
+            fi
+            printf '%s version exit=%s stdout-hex:\n' "$role" "$status"
+            od -An -v -tx1 "$scratch/$role.stdout"
+            printf '%s stderr-hex:\n' "$role"
+            od -An -v -tx1 "$scratch/$role.stderr"
+            return "$status"
+          }
+          capture_version "$PUBLISH_BIN" publish
+          legacy_version_status=0
+          capture_version "$PREPARE_BIN" legacy || legacy_version_status=$?
+          # The committed version is the dev sentinel, not a new or
+          # existing release tag. No git tag or GoReleaser invocation.
+          version=$(jq -er '.version | select(.=="0.0.0")' "$scratch/plugin.before")
+          jq -e '(.downloads|type)=="array" and (.downloads|length)==4 and all(.downloads[]; (.url|type)=="string" and (.url|test("^https://github\\.com/GoCodeAlone/workflow-plugin-payments/releases/download/v[0-9]+\\.[0-9]+\\.[0-9]+/workflow-plugin-payments-(linux|darwin)-(amd64|arm64)\\.tar\\.gz$")))' "$scratch/plugin.before" >/dev/null
+          (
+            cd "$work"
+            timeout --kill-after=5s 60s "$PUBLISH_BIN" plugin validate-contract .
+            # Explicit sentinel string tests the read-only release-contract
+            # parser, not the existence or eligibility of a real release.
+            timeout --kill-after=5s 60s "$PUBLISH_BIN" plugin validate-contract --for-publish --tag "v$version" .
+          )
+          hook_status=0
+          (
+            cd "$work"
+            WFCTL_PREPARE_BIN="$PREPARE_BIN" timeout --kill-after=5s 60s bash scripts/goreleaser-prepare.sh "$version"
+          ) || hook_status=$?
+          if [[ "$hook_status" != 0 ]]; then
+            if cmp -s "$scratch/plugin.before" "$work/plugin.json" && [[ ! -e "$work/plugin.json.orig" && ! -L "$work/plugin.json.orig" ]]; then
+              printf 'PAYMENTS_LEGACY_HOOK_REFUSED_OR_FAILED_ORIGINAL_RESTORED exit=%s\n' "$hook_status"
+            else
+              printf 'PAYMENTS_LEGACY_HOOK_FAILED_ORIGINAL_NOT_RESTORED exit=%s\n' "$hook_status" >&2
+            fi
+            exit 1
+          fi
+          [[ -f "$work/plugin.json.orig" && ! -L "$work/plugin.json.orig" ]]
+          cmp "$scratch/plugin.before" "$work/plugin.json.orig"
+          jq -e --arg version "$version" --slurpfile before "$scratch/plugin.before" '
+            . == ($before[0] | .version=$version | .downloads |= map(.url |= sub("releases/download/v[^/]*/";"releases/download/v"+$version+"/")))
+          ' "$work/plugin.json" >/dev/null
+          (
+            cd "$work"
+            timeout --kill-after=5s 60s "$PUBLISH_BIN" plugin validate-contract .
+            timeout --kill-after=5s 60s "$PUBLISH_BIN" plugin validate-contract --for-publish --tag "v$version" --release-dir . .
+          )
+          cmp "$scratch/plugin.before" plugin.json
+          cmp plugin.contracts.json "$work/plugin.contracts.json"
+          cmp scripts/goreleaser-prepare.sh "$work/scripts/goreleaser-prepare.sh"
+          git diff --exit-code -- plugin.json plugin.contracts.json scripts/goreleaser-prepare.sh
+          if [[ "$PREPARE_SETUP_OUTCOME" != success || "$legacy_version_status" != 0 ]]; then
+            echo '::error::Legacy setup/version failed; hook result is diagnostic only, not qualification'
+            exit 1
+          fi
+          qualified=true
+          QUALIFY

@@ -101,10 +101,12 @@ The CLI surface is registered via [the plugin-CLI registry](https://github.com/G
 |---|---|
 | `payments.PaymentProvider` Go interface | `WebhookEndpointEnsure` added at v0.3.0; latest release is the source of truth (see [releases](https://github.com/GoCodeAlone/workflow-plugin-payments/releases)) |
 | stripe-go | v85 |
-| Minimum workflow engine | v0.53.0 (declared in `plugin.json:minEngineVersion`) |
+| Minimum workflow engine | v0.57.2 (declared in `plugin.json:minEngineVersion`) |
 | Minimum wfctl for plugin-CLI dispatch | **v0.27.5** (4-fix lineage: `#591`/`#595`/`#612`/`#613`) |
 
-Note: the repo-level `plugin.json` records the most recent release's version metadata at release time (via `goreleaser-prepare.sh`). Between releases the file lags behind the Git tag — always trust the [releases page](https://github.com/GoCodeAlone/workflow-plugin-payments/releases) and the [registry manifest](https://github.com/GoCodeAlone/workflow-registry/blob/main/plugins/payments/manifest.json) over the in-tree `plugin.json` version field.
+Note: the repo-level `plugin.json` records the most recent release's version metadata at release time (via `goreleaser-prepare.sh`). Between releases the file lags behind the Git tag — always trust the [releases page](https://github.com/GoCodeAlone/workflow-plugin-payments/releases) and the [registry manifest](https://github.com/GoCodeAlone/workflow-registry/blob/main/plugins/workflow-plugin-payments/manifest.json) over the in-tree `plugin.json` version field.
+
+The engine floor is v0.57.2 because earlier supported-version hosts could reject file-configured strict-proto payment steps when executing them with the engine-injected `_config_dir` field. The historical host test exercises the real external plugin manager and a keyless fee calculation against v0.57.2. This runtime floor is separate from the wfctl CLI dispatch floor.
 
 The wfctl floor is real: earlier versions silently fail to dispatch `wfctl payments …` because of bugs in BuildCLIRegistry's binary-path resolution, the post-install plugin.json's stripped `cliCommands`, etc. Pin `setup-wfctl@v1` to `version: v0.27.5` or later.
 

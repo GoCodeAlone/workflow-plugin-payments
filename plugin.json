@@ -7,7 +7,7 @@
     "type": "external",
     "tier": "core",
     "private": false,
-    "minEngineVersion": "0.53.0",
+    "minEngineVersion": "0.57.2",
     "required_secrets": [
         {
             "name": "STRIPE_SECRET_KEY",

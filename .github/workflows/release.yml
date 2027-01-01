@@ -2,48 +2,94 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  release:
+    types: [published]
 
 permissions:
-  contents: write
+  contents: read
+
+# A tag-bound draft build is not a publish lease. The coordinator owns the
+# exclusive release-writer window and verifies immutable publication separately.
+concurrency:
+  group: payments-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
-    # The publish checks and the GoReleaser before hook use different CLI
-    # contracts. Keep their version and platform checksum pairs independent.
+    timeout-minutes: 20
     env:
-      WFCTL_PUBLISH_VERSION: v0.63.2
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
+      GOFLAGS: '-mod=readonly'
+      GOAUTH: 'off'
+      GOENV: 'off'
+      GOPRIVATE: ''
+      GONOPROXY: 'none'
+      GONOSUMDB: 'none'
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+      GOVCS: '*:off'
       WFCTL_PREPARE_VERSION: v0.20.1
+      WFCTL_SHA256: a0cb54574ef42b6beed88f2b70fb9cb01bd29f8579b0bb6e44b49d626051b8a4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version-file: go.mod
-          cache: true
-
-      - name: Require the pinned Linux AMD64 target
+          cache: false
+      - name: Verify signed tag and release absence
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$RUNNER_OS/$RUNNER_ARCH" != Linux/X64 ]]; then
-            echo "::error::wfctl checksums require Linux/X64"
-            exit 1
-          fi
-      - name: Set up publish contract validator
-        uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+          set -euo pipefail
+          umask 077
+          [[ "$GITHUB_REPOSITORY" == GoCodeAlone/workflow-plugin-payments &&
+             "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ &&
+             ${#GITHUB_REF_NAME} -le 64 && "$GITHUB_REF" == "refs/tags/$GITHUB_REF_NAME" &&
+             "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" &&
+             "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" &&
+             "$GITHUB_RUN_ATTEMPT" == 1 && "$RUNNER_OS/$RUNNER_ARCH" == Linux/X64 ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" |
+            jq -e --arg sha "$GITHUB_SHA" '.object.type=="commit" and .object.sha==$sha' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" |
+            jq -e --arg sha "$GITHUB_SHA" '.sha==$sha and .verification.verified==true' >/dev/null
+          # Complete bounded result; a failed or ambiguous lookup is not absence.
+          scratch=$(mktemp -d "$RUNNER_TEMP/payments-release-preflight.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          (ulimit -f 8192; timeout --kill-after=5s 30s gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$scratch/releases.json")
+          jq -es --arg tag "$GITHUB_REF_NAME" '
+            length==1 and (.[0] | type=="array" and length>0 and length<=1000
+              and all(.[]; type=="array" and length<=100 and all(.[]; type=="object" and (.tag_name|type)=="string" and (.id|type)=="number"))
+              and ([.[][]|.id]|length)==([.[][]|.id]|unique|length)
+              and ([.[][]|.tag_name]|length)==([.[][]|.tag_name]|unique|length)
+              and ([.[][]|select(.tag_name==$tag)]|length)==0)
+          ' "$scratch/releases.json" >/dev/null
+      - name: Set up verified wfctl
+        uses: GoCodeAlone/setup-wfctl@4e13a33aa45854f7f457847b02c6ee86e1e51ea0 # v1.4.0
         with:
-          version: ${{ env.WFCTL_PUBLISH_VERSION }}
-          install-dir: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PUBLISH_VERSION }}
-          expected-sha256: 046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0
+          version: v0.104.0
+          install-dir: ${{ runner.temp }}/payments-wfctl-${{ github.run_id }}-${{ github.run_attempt }}
+          expected-sha256: ${{ env.WFCTL_SHA256 }}
           use-cache: 'false'
           skip-update: true
       - name: Validate plugin contract for publish (pre-build)
         run: |
-          "${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PUBLISH_VERSION }}/wfctl" plugin validate-contract --for-publish --tag "$GITHUB_REF_NAME" .
+          set -euo pipefail
+          WFCTL_BIN="$RUNNER_TEMP/payments-wfctl-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/wfctl"
+          [[ -f "$WFCTL_BIN" && ! -L "$WFCTL_BIN" && -x "$WFCTL_BIN" ]]
+          test "$(realpath -- "$WFCTL_BIN")" = "$WFCTL_BIN"
+          printf '%s  %s\n' "$WFCTL_SHA256" "$WFCTL_BIN" | sha256sum --check --strict
+          "$WFCTL_BIN" plugin validate-contract --for-publish --tag "$GITHUB_REF_NAME" .
       - name: Set up GoReleaser manifest validator
         uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
         with:
@@ -52,52 +98,179 @@ jobs:
           expected-sha256: 6b2e95aad70f6acc9ed9feccde955a4496515c95a83a463f6546a015660bd8b4
           use-cache: 'false'
           skip-update: true
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
+      - name: Verify locked dependencies
+        run: go mod verify
+      - name: Stage release draft
+        uses: goreleaser/goreleaser-action@5daf1e915a5f0af01ddbcd89a43b8061ff4f1a89
         with:
-          version: "~> v2"
+          distribution: goreleaser
+          version: '2.20.7'
           args: release --clean
         env:
           WFCTL_PREPARE_BIN: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PREPARE_VERSION }}/wfctl
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # workflow#765: runtime truth-check via plugin verify-capabilities.
-      - name: Verify capabilities (runtime truth-check)
+      - name: Verify required native capability and complete packaged archives
         run: |
-          RUNNER_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-          BIN=$(jq -r --arg arch "$RUNNER_ARCH" \
-            '[.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch and (.name|startswith("workflow-plugin-payments")))] | .[0].path // ""' \
-            dist/artifacts.json)
-          if [ -z "$BIN" ] || [ "$BIN" = "null" ]; then
-            echo "::warning::No matching linux/$RUNNER_ARCH binary in dist/artifacts.json; skipping verify-capabilities"
-            jq '.[] | {name, type, goos, goarch, path}' dist/artifacts.json
-            exit 0
-          fi
-          "${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PUBLISH_VERSION }}/wfctl" plugin verify-capabilities --binary "$BIN" .
-      - name: Verify shipped plugin.json carries tag (post-build)
-        run: |
-          "${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PUBLISH_VERSION }}/wfctl" plugin validate-contract --for-publish --tag "$GITHUB_REF_NAME" --release-dir . .
-      - name: Publish GitHub release
-        if: ${{ success() }}
+          set -euo pipefail
+          WFCTL_BIN="$RUNNER_TEMP/payments-wfctl-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/wfctl"
+          umask 077
+          id=workflow-plugin-payments
+          version=${GITHUB_REF_NAME#v}
+          root=$(pwd -P)
+          regular() {
+            [[ -f "$1" && -s "$1" && ! -L "$1" ]]
+            test "$(realpath -- "$1")" = "$root/$1"
+          }
+          for file in plugin.json plugin.contracts.json LICENSE dist/metadata.json dist/artifacts.json dist/checksums.txt; do
+            regular "$file"
+            test "$(wc -c < "$file")" -le 1048576
+          done
+          test "$(wc -c < dist/checksums.txt)" -le 4096
+          git diff --exit-code HEAD -- . ':!plugin.json'
+          expected=$(git show "$GITHUB_SHA:plugin.json" |
+            sed -e "s/\"version\": \".*\"/\"version\": \"$version\"/" -e "s|releases/download/v[^/]*/|releases/download/v$version/|g" | sha256sum)
+          actual=$(sha256sum plugin.json)
+          test "${expected%% *}" = "${actual%% *}"
+          jq -e --arg id "$id" --arg version "$version" '.name==$id and .version==$version' plugin.json >/dev/null
+          jq -e --arg id "$id" --arg version "$version" --arg tag "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" '
+            .project_name==$id and .version==$version and .tag==$tag and .commit==$sha
+            and .runtime.goos=="linux" and .runtime.goarch=="amd64"
+          ' dist/metadata.json >/dev/null
+          rows=$(jq -er --arg id "$id" '
+            if type!="array" then error("artifact inventory") else . end |
+            [.[] | select(.type=="Binary")] as $bins |
+            if ($bins|length)==4 and
+               ([$bins[]|[.goos,.goarch]|join("/")] | sort)==["darwin/amd64","darwin/arm64","linux/amd64","linux/arm64"] and
+               ([$bins[].path]|unique|length)==4 and
+               all($bins[]; .internal_type==4 and .extra.ID=="workflow-plugin-payments" and .name==$id
+                 and (.path|type=="string" and test("^dist/[A-Za-z0-9._/-]+$") and (split("/")|all(.[]; .!="" and .!="." and .!="..")))
+                 and (.path|split("/")|last)==$id)
+            then $bins[]|[.goos,.goarch,.path]|@tsv else error("four exact binaries required") end
+          ' dist/artifacts.json)
+          mkdir dist/release-custody
+          : > dist/release-custody/archives.jsonl
+          : > dist/release-custody/expected-checksums.txt
+          native=
+          while IFS=$'\t' read -r os arch binary; do
+            archive="dist/$id-$os-$arch.tar.gz"
+            regular "$binary"
+            regular "$archive"
+            test -x "$binary"
+            if [[ "$os/$arch" == linux/amd64 ]]; then native="$binary"; fi
+            size=$(wc -c < "$archive")
+            [[ "$size" -gt 0 && "$size" -le 1073741824 ]]
+            digest=$(sha256sum "$archive")
+            digest=${digest%% *}
+            printf '%s %s\n' "$digest" "${archive#dist/}" >> dist/release-custody/expected-checksums.txt
+            jq -nc --arg target "$os-$arch" --arg archive "$archive" --arg binary "$binary" --arg id "$id" --arg digest "sha256:$digest" --argjson size "$size" '
+              {target:$target,path:$archive,bytes:$size,sha256:$digest,members:[
+                {name:"plugin.json",path:"plugin.json",role:"source",mode:420},
+                {name:"plugin.contracts.json",path:"plugin.contracts.json",role:"source",mode:420},
+                {name:"LICENSE",path:"LICENSE",role:"source",mode:420},
+                {name:$id,path:$binary,role:"binary",mode:493}
+              ]}
+            ' >> dist/release-custody/archives.jsonl
+          done <<< "$rows"
+          [[ -n "$native" ]]
+          test "$(wc -l < dist/release-custody/expected-checksums.txt)" -eq 4
+          awk 'NF!=2 || length($1)!=64 || $1 !~ /^[a-f0-9]+$/ {exit 1} {print $1 " " $2}' dist/checksums.txt |
+            LC_ALL=C sort > dist/release-custody/actual-checksums.txt
+          LC_ALL=C sort dist/release-custody/expected-checksums.txt | cmp --silent - dist/release-custody/actual-checksums.txt
+          : > dist/release-custody/metadata.jsonl
+          for file in dist/metadata.json dist/artifacts.json; do
+            digest=$(sha256sum "$file")
+            jq -nc --arg path "$file" --arg digest "sha256:${digest%% *}" --argjson size "$(wc -c < "$file")" \
+              '{path:$path,bytes:$size,sha256:$digest}' >> dist/release-custody/metadata.jsonl
+          done
+          jq -n --slurpfile archives dist/release-custody/archives.jsonl --slurpfile metadata dist/release-custody/metadata.jsonl \
+            '{schema:"workflow.release-archive-plan.v1",archives:$archives,metadata:$metadata}' > dist/release-custody/plan.json
+          verify_wfctl() {
+            [[ -f "$WFCTL_BIN" && ! -L "$WFCTL_BIN" && -x "$WFCTL_BIN" ]]
+            test "$(realpath -- "$WFCTL_BIN")" = "$WFCTL_BIN"
+            printf '%s  %s\n' "$WFCTL_SHA256" "$WFCTL_BIN" | sha256sum --check --strict
+          }
+          verify_wfctl
+          "$WFCTL_BIN" plugin verify-capabilities --binary "$root/$native" .
+          verify_wfctl
+          "$WFCTL_BIN" plugin validate-contract --for-publish --tag "$GITHUB_REF_NAME" --release-dir . .
+          verify_wfctl
+          "$WFCTL_BIN" plugin verify-release-archives --plan dist/release-custody/plan.json . > dist/release-custody/proof.json
+          jq -e '. == {schema:"workflow.release-archive-proof.v1",archives:4,members:16,metadata:2}' dist/release-custody/proof.json
+          verify_wfctl
+      - name: Observe exact draft assets without publication
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${{ github.ref_name }}" --draft=false --repo "${{ github.repository }}"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/payments-release-readback.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          (ulimit -f 8192; timeout --kill-after=5s 30s gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$scratch/releases.json")
+          jq -es --arg tag "$GITHUB_REF_NAME" '
+            select(length==1) | .[0] |
+            select(type=="array" and length>0 and length<=1000 and all(.[]; type=="array" and length<=100
+              and all(.[]; type=="object" and (.tag_name|type)=="string" and (.id|type)=="number"))
+              and ([.[][]|.id]|length)==([.[][]|.id]|unique|length)
+              and ([.[][]|.tag_name]|length)==([.[][]|.tag_name]|unique|length)) |
+            [.[][]|select(.tag_name==$tag)] | select(length==1) | .[0] |
+            select(.draft==true and .prerelease==false and (.id|type)=="number" and .id>0 and .id<=9007199254740991 and (.id|floor)==.id and (.assets|type)=="array" and (.assets|length)==5) |
+            {id,assets:(.assets|map(select(.state=="uploaded" and (.id|type)=="number" and .id>0 and .id<=9007199254740991 and (.id|floor)==.id and (.name|type)=="string" and (.size|type)=="number" and .size>0 and .size<=1073741824 and (.size|floor)==.size and (.digest|type)=="string" and (.digest|test("^sha256:[a-f0-9]{64}$")))|{id,name,size,digest})|sort_by(.name))} |
+            select((.assets|length)==5 and ([.assets[].id]|unique|length)==5 and ([.assets[].name]|unique|length)==5)
+          ' "$scratch/releases.json" > "$scratch/draft.json"
+          jq -c '.archives[]|{name:(.path|split("/")|last),size:.bytes,digest:.sha256}' dist/release-custody/plan.json > "$scratch/local.jsonl"
+          digest=$(sha256sum dist/checksums.txt)
+          jq -nc --arg digest "sha256:${digest%% *}" --argjson size "$(wc -c < dist/checksums.txt)" \
+            '{name:"checksums.txt",size:$size,digest:$digest}' >> "$scratch/local.jsonl"
+          jq -sc 'sort_by(.name)' "$scratch/local.jsonl" > "$scratch/local.json"
+          jq -e --slurpfile local "$scratch/local.json" '(.assets|map({name,size,digest}))==$local[0]' "$scratch/draft.json" >/dev/null
+          release_id=$(jq -er '.id | select(.>0 and floor==.)' "$scratch/draft.json")
+          (ulimit -f 8192; timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$scratch/exact.json")
+          jq -es --arg tag "$GITHUB_REF_NAME" --slurpfile draft "$scratch/draft.json" '
+            length==1 and (.[0] | .draft==true and .prerelease==false and .tag_name==$tag
+              and .id==$draft[0].id and (.assets|length)==5 and all(.assets[]; .state=="uploaded")
+              and (.assets|map({id,name,size,digest})|sort_by(.name))==$draft[0].assets)
+          ' "$scratch/exact.json" >/dev/null
+          jq -nc --arg repo "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" --arg source "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
+            --slurpfile draft "$scratch/draft.json" \
+            '{repository:$repo,tag:$tag,source:$source,run:$run,draft:$draft[0]}' > dist/release-custody/draft.json
+          echo 'Qualified draft observed; publication requires independent exact asset readback.'
+      - name: Retain draft custody evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: payments-draft-custody
+          path: |
+            dist/release-custody/plan.json
+            dist/release-custody/proof.json
+            dist/release-custody/draft.json
+          if-no-files-found: error
 
   notify-workflow-registry:
     name: Notify workflow-registry
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    needs: release
     if: >-
-      !github.event.deleted
-      && !contains(github.ref_name, '-')
+      github.event_name == 'release'
+      && !github.event.release.prerelease
+      && !github.event.release.draft
+      && !contains(github.event.release.tag_name, '-')
       && github.repository == 'GoCodeAlone/workflow-plugin-payments'
     steps:
+      - name: Verify exact immutable published release before Registry notification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ && "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          release=$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          jq -es --arg id "$RELEASE_ID" --arg tag "$RELEASE_TAG" 'length==1 and (.[0] | .tag_name==$tag and (.id|tostring)==$id and .draft==false and .immutable==true and .prerelease==false)' <<< "$release" >/dev/null
       - name: Trigger registry manifest sync
-        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697  # v4
+        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4
         with:
           token: ${{ secrets.repo_dispatch_token }}
           repository: GoCodeAlone/workflow-registry
           event-type: plugin-release
           client-payload: |-
-            {"plugin": "payments", "tag": "${{ github.ref_name }}"}
+            {"plugin": "workflow-plugin-payments", "tag": "${{ github.event.release.tag_name }}"}

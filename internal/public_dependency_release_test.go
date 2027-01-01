@@ -3,6 +3,7 @@ package internal
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -75,30 +76,45 @@ func TestPublicDependencyReleaseCredentials(t *testing.T) {
 		{
 			path: ".github/workflows/release.yml",
 			required: []string{
-				"permissions:\n  contents: write",
+				"permissions:\n  contents: read",
 				"fetch-depth: 0",
 				"go-version-file: go.mod",
-				"WFCTL_PUBLISH_VERSION: v0.63.2",
 				"WFCTL_PREPARE_VERSION: v0.20.1",
-				"expected-sha256: 046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0",
 				"expected-sha256: 6b2e95aad70f6acc9ed9feccde955a4496515c95a83a463f6546a015660bd8b4",
+				"GoCodeAlone/setup-wfctl@4e13a33aa45854f7f457847b02c6ee86e1e51ea0",
+				"version: v0.104.0",
+				"a0cb54574ef42b6beed88f2b70fb9cb01bd29f8579b0bb6e44b49d626051b8a4",
+				"goreleaser/goreleaser-action@5daf1e915a5f0af01ddbcd89a43b8061ff4f1a89",
+				"version: '2.20.7'",
 				"plugin validate-contract --for-publish --tag \"$GITHUB_REF_NAME\" .",
 				"args: release --clean",
 				"WFCTL_PREPARE_BIN: ${{ runner.temp }}/wfctl-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ env.WFCTL_PREPARE_VERSION }}/wfctl",
 				"GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
-				"plugin verify-capabilities --binary \"$BIN\" .",
+				"plugin verify-capabilities --binary \"$root/$native\" .",
 				"plugin validate-contract --for-publish --tag \"$GITHUB_REF_NAME\" --release-dir . .",
-				"if: ${{ success() }}",
-				"gh release edit \"${{ github.ref_name }}\" --draft=false --repo \"${{ github.repository }}\"",
+				"plugin verify-release-archives --plan",
+				"[[ -n \"$native\" ]]",
+				"if: github.event_name == 'push'",
+				"types: [published]",
+				"github.event_name == 'release'",
+				".immutable==true",
+				"Qualified draft observed; publication requires independent exact asset readback.",
 				"token: ${{ secrets.repo_dispatch_token }}",
 				"repository: GoCodeAlone/workflow-registry",
 				"event-type: plugin-release",
+				"\"plugin\": \"workflow-plugin-payments\"",
 			},
 			counts: map[string]int{
-				"persist-credentials: false":  1,
-				"secrets.GITHUB_TOKEN":        2,
-				"secrets.RELEASES_TOKEN":      0,
-				"secrets.repo_dispatch_token": 1,
+				"persist-credentials: false":   1,
+				"secrets.GITHUB_TOKEN":         1,
+				"secrets.RELEASES_TOKEN":       0,
+				"secrets.repo_dispatch_token":  1,
+				"gh release edit":              0,
+				"skipping verify-capabilities": 0,
+				"~> v2":                        0,
+				"draft: false":                 0,
+				"repos.updateRelease":          0,
+				"tar -x":                       0,
 			},
 		},
 		{
@@ -158,6 +174,16 @@ func TestPublicDependencyReleaseCredentials(t *testing.T) {
 				t.Fatal(err)
 			}
 			content := string(raw)
+			if tc.path == ".github/workflows/release.yml" {
+				jobEnv := strings.Index(content, "\n    env:\n")
+				jobSteps := strings.Index(content, "\n    steps:\n")
+				if jobEnv < 0 || jobSteps <= jobEnv || regexp.MustCompile(`(?i)\$\{\{\s*runner(?:\.|\[)`).MatchString(content[jobEnv:jobSteps]) {
+					t.Error("job environment must not depend on runner context")
+				}
+				if strings.Count(content, `WFCTL_BIN="$RUNNER_TEMP/payments-wfctl-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/wfctl"`) != 2 {
+					t.Error("verifier consumers must use the exact installed runtime path")
+				}
+			}
 			for _, violation := range publicDependencyCredentialViolations(content) {
 				t.Errorf("public Go dependency fetch must not use %s", violation)
 			}
@@ -185,6 +211,10 @@ func TestPublicDependencyCredentialViolations(t *testing.T) {
 		{"asset-download", "GH_TOKEN: ${{ secrets.RELEASES_TOKEN || secrets.GITHUB_TOKEN }}", 0},
 		{"scoped-publish", "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}", 0},
 		{"registry-notify", "token: ${{ secrets.repo_dispatch_token }}", 0},
+		{"canonical-empty", "      GOPRIVATE: ''\n      GONOPROXY: 'none'\n      GONOSUMDB: 'none'", 0},
+		{"mixed-private", "      GOPRIVATE: ''\nGOPRIVATE=github.com/GoCodeAlone/* go build", 1},
+		{"mixed-sumdb", "      GONOSUMDB: 'none'\nGONOSUMDB: github.com/GoCodeAlone/*", 1},
+		{"mixed-proxy", "      GONOPROXY: 'none'\nGONOPROXY: github.com/GoCodeAlone/*", 1},
 		{"private", "GOPRIVATE: github.com/GoCodeAlone/*", 1},
 		{"sumdb", "GONOSUMDB: github.com/GoCodeAlone/*", 1},
 		{"sumcheck", "GONOSUMCHECK: github.com/GoCodeAlone/*", 1},
@@ -201,7 +231,16 @@ func TestPublicDependencyCredentialViolations(t *testing.T) {
 }
 
 func publicDependencyCredentialViolations(content string) []string {
-	content = strings.ToLower(content)
+	// Exact canonical safe public-fetch settings are not a private bypass.
+	// Ignore only entire lines; mixed lines and other occurrences remain visible.
+	lines := strings.Split(content, "\n")
+	for i, line := range lines {
+		switch line {
+		case "      GOPRIVATE: ''", "      GONOPROXY: 'none'", "      GONOSUMDB: 'none'":
+			lines[i] = ""
+		}
+	}
+	content = strings.ToLower(strings.Join(lines, "\n"))
 	var violations []string
 	for _, name := range []string{"goprivate", "gonosumdb", "gonosumcheck", "gonoproxy", "insteadof"} {
 		if strings.Contains(content, name) {

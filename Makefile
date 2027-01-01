@@ -7,10 +7,10 @@ INSTALL_DIR ?= data/plugins/$(BINARY_NAME)
 PLATFORMS = linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
 build:
-	GOPRIVATE=github.com/GoCodeAlone/* go build $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/$(BINARY_NAME)
+	go build $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/$(BINARY_NAME)
 
 test:
-	GOPRIVATE=github.com/GoCodeAlone/* go test ./... -v -race
+	go test ./... -v -race
 
 install: build
 	mkdir -p $(DESTDIR)/$(INSTALL_DIR)
@@ -24,7 +24,7 @@ cross-build:
 		arch=$${platform##*/}; \
 		output=bin/$(BINARY_NAME)-$${os}-$${arch}; \
 		echo "Building $${output}..."; \
-		CGO_ENABLED=0 GOOS=$${os} GOARCH=$${arch} GOPRIVATE=github.com/GoCodeAlone/* \
+		CGO_ENABLED=0 GOOS=$${os} GOARCH=$${arch} \
 			go build $(LDFLAGS) -o $${output} ./cmd/$(BINARY_NAME); \
 	done
 

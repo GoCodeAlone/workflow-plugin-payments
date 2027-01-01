@@ -36,6 +36,10 @@ func (c *CLIProvider) RunCLI(args []string) int {
 }
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
+	return runCLIWithProvider(args, stdout, stderr, buildCLIProvider)
+}
+
+func runCLIWithProvider(args []string, stdout, stderr io.Writer, buildProvider func(string, string) (payments.PaymentProvider, error)) int {
 	if len(args) < 2 || args[0] != "payments" {
 		fmt.Fprintln(stderr, "usage: wfctl payments <subcommand> [options]")
 		fmt.Fprintln(stderr, "subcommands:")
@@ -44,14 +48,14 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	switch {
 	case args[1] == "webhook" && len(args) >= 3 && args[2] == "ensure":
-		return runWebhookEnsure(args[3:], stdout, stderr)
+		return runWebhookEnsure(args[3:], stdout, stderr, buildProvider)
 	default:
 		fmt.Fprintf(stderr, "unknown subcommand: %s\n", strings.Join(args[1:], " "))
 		return 2
 	}
 }
 
-func runWebhookEnsure(args []string, stdout, stderr io.Writer) int {
+func runWebhookEnsure(args []string, stdout, stderr io.Writer, buildProvider func(string, string) (payments.PaymentProvider, error)) int {
 	fs := flag.NewFlagSet("payments webhook ensure", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	url := fs.String("url", "", "https URL the provider will POST events to (required)")
@@ -97,7 +101,7 @@ func runWebhookEnsure(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	prov, err := buildCLIProvider(*provider, apiKey)
+	prov, err := buildProvider(*provider, apiKey)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -134,19 +138,12 @@ func runWebhookEnsure(args []string, stdout, stderr io.Writer) int {
 func buildCLIProvider(name, apiKey string) (payments.PaymentProvider, error) {
 	switch name {
 	case "stripe":
-		return newStripeProviderFromKey(apiKey), nil
+		return newStripeProvider(map[string]any{"secretKey": apiKey})
 	case "paypal":
 		return nil, fmt.Errorf("paypal CLI provider not implemented (see PaymentProvider.WebhookEndpointEnsure stub)")
 	default:
 		return nil, fmt.Errorf("unknown provider %q", name)
 	}
-}
-
-// newStripeProviderFromKey constructs a stripeProvider with just an API key —
-// all other config (defaultCurrency, webhookSecret, backends) is irrelevant
-// for the webhook-ensure code path.
-func newStripeProviderFromKey(secretKey string) *stripeProvider {
-	return &stripeProvider{secretKey: secretKey}
 }
 
 func splitEvents(csv string) []string {

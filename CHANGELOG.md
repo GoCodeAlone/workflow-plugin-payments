@@ -6,6 +6,11 @@ follow SemVer.
 
 ## [Unreleased]
 
+### Fixed
+- Stripe API calls keep credentials and SDK transport scoped to the configured
+  provider instance, including multi-request operations, and honor the caller's
+  context. Concurrent providers no longer write the package-global API key.
+
 ### Changed
 - Correct the minimum supported Workflow engine from v0.53.0 to v0.57.2.
   The older host rejects its own `_config_dir` field during strict-proto step

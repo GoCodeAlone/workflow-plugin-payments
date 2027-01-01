@@ -3,11 +3,13 @@ package internal
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,6 +17,13 @@ import (
 	"time"
 
 	"github.com/GoCodeAlone/workflow-plugin-payments/payments"
+)
+
+const (
+	paypalSandboxEndpoint    = "https://api-m.sandbox.paypal.com"
+	paypalProductionEndpoint = "https://api-m.paypal.com"
+	paypalTokenResponseLimit = 64 << 10
+	paypalAPIResponseLimit   = 4 << 20
 )
 
 // paypalProvider implements payments.PaymentProvider via PayPal REST API v2.
@@ -31,6 +40,11 @@ type paypalProvider struct {
 }
 
 func newPayPalProvider(config map[string]any) (*paypalProvider, error) {
+	// The legacy map configuration is intentionally not an endpoint authority.
+	// Tests inject a scoped transport instead of accepting arbitrary URLs here.
+	if _, exists := config["_baseURL"]; exists {
+		return nil, fmt.Errorf("paypal provider: custom endpoint is not supported")
+	}
 	clientID, _ := config["clientId"].(string)
 	if clientID == "" {
 		clientID, _ = config["client_id"].(string)
@@ -43,15 +57,22 @@ func newPayPalProvider(config map[string]any) (*paypalProvider, error) {
 		return nil, fmt.Errorf("paypal provider: clientId and clientSecret are required")
 	}
 
-	env, _ := config["environment"].(string)
-	baseURL := "https://api-m.sandbox.paypal.com"
-	if env == "production" || env == "live" {
-		baseURL = "https://api-m.paypal.com"
+	var environment string
+	if raw, exists := config["environment"]; exists {
+		var ok bool
+		environment, ok = raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("paypal provider: invalid environment")
+		}
 	}
-
-	// Allow override for tests.
-	if testURL, _ := config["_baseURL"].(string); testURL != "" {
-		baseURL = testURL
+	var baseURL string
+	switch environment {
+	case "", "sandbox":
+		baseURL = paypalSandboxEndpoint
+	case "production", "live":
+		baseURL = paypalProductionEndpoint
+	default:
+		return nil, fmt.Errorf("paypal provider: invalid environment")
 	}
 
 	webhookID, _ := config["webhook_id"].(string)
@@ -64,8 +85,63 @@ func newPayPalProvider(config map[string]any) (*paypalProvider, error) {
 		clientSecret: clientSecret,
 		baseURL:      baseURL,
 		webhookID:    webhookID,
-		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		httpClient:   newPayPalHTTPClient(),
 	}, nil
+}
+
+// newPayPalHTTPClient uses a provider-owned direct TLS transport. Do not
+// inherit endpoint, proxy or redirect behavior from the caller's environment.
+func newPayPalHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+			ForceAttemptHTTP2:      true,
+			MaxIdleConns:           10,
+			MaxIdleConnsPerHost:    2,
+			IdleConnTimeout:        90 * time.Second,
+			TLSHandshakeTimeout:    10 * time.Second,
+			ResponseHeaderTimeout:  30 * time.Second,
+			MaxResponseHeaderBytes: 64 << 10,
+			ExpectContinueTimeout:  time.Second,
+		},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// newRequest verifies the exact API origin before any credential is attached.
+func (p *paypalProvider) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	if p.baseURL != paypalSandboxEndpoint && p.baseURL != paypalProductionEndpoint {
+		return nil, fmt.Errorf("paypal API endpoint is not approved")
+	}
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return nil, fmt.Errorf("paypal API path is invalid")
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.baseURL+path, body)
+	if err != nil || req.URL.Scheme != "https" || req.URL.Host != strings.TrimPrefix(p.baseURL, "https://") || req.URL.User != nil || req.URL.Opaque != "" {
+		return nil, fmt.Errorf("paypal API request is invalid")
+	}
+	return req, nil
+}
+
+func readPayPalResponse(ctx context.Context, resp *http.Response, limit int64) ([]byte, error) {
+	if resp.ContentLength > limit {
+		return nil, fmt.Errorf("paypal response exceeds limit")
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("paypal response read failed")
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("paypal response exceeds limit")
+	}
+	return body, nil
 }
 
 // getAccessToken returns a cached or freshly-fetched OAuth2 token.
@@ -80,7 +156,7 @@ func (p *paypalProvider) getAccessToken(ctx context.Context) (string, error) {
 	data := url.Values{}
 	data.Set("grant_type", "client_credentials")
 
-	req, err := http.NewRequestWithContext(ctx, "POST", p.baseURL+"/v1/oauth2/token", strings.NewReader(data.Encode()))
+	req, err := p.newRequest(ctx, "POST", "/v1/oauth2/token", strings.NewReader(data.Encode()))
 	if err != nil {
 		return "", err
 	}
@@ -90,20 +166,31 @@ func (p *paypalProvider) getAccessToken(ctx context.Context) (string, error) {
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("paypal token request: %w", err)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("paypal token request failed")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("paypal token request: HTTP %d", resp.StatusCode)
+	}
 
+	body, err := readPayPalResponse(ctx, resp, paypalTokenResponseLimit)
+	if err != nil {
+		return "", err
+	}
 	var result struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 		Error       string `json:"error"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("paypal token decode: %w", err)
+	if err := json.Unmarshal(body, &result); err != nil {
+		return "", fmt.Errorf("paypal token decode failed")
 	}
-	if result.Error != "" || result.AccessToken == "" {
-		return "", fmt.Errorf("paypal token error: %s", result.Error)
+	if result.Error != "" || result.AccessToken == "" || result.ExpiresIn <= 0 ||
+		int64(result.ExpiresIn) > int64(math.MaxInt64)/int64(time.Second) {
+		return "", fmt.Errorf("paypal token response invalid")
 	}
 
 	p.accessToken = result.AccessToken
@@ -113,21 +200,20 @@ func (p *paypalProvider) getAccessToken(ctx context.Context) (string, error) {
 
 // doJSON performs an authenticated JSON request.
 func (p *paypalProvider) doJSON(ctx context.Context, method, path string, body any) ([]byte, int, error) {
-	token, err := p.getAccessToken(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, fmt.Errorf("paypal API request encode failed")
 		}
 		bodyReader = bytes.NewReader(b)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, p.baseURL+path, bodyReader)
+	req, err := p.newRequest(ctx, method, path, bodyReader)
+	if err != nil {
+		return nil, 0, err
+	}
+	token, err := p.getAccessToken(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -136,11 +222,19 @@ func (p *paypalProvider) doJSON(ctx context.Context, method, path string, body a
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		return nil, 0, fmt.Errorf("paypal API request failed")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Callers preserve their typed refusal/status behavior. Never expose
+		// or consume arbitrary provider error response bodies.
+		return nil, resp.StatusCode, nil
+	}
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readPayPalResponse(ctx, resp, paypalAPIResponseLimit)
 	return respBody, resp.StatusCode, err
 }
 
@@ -169,15 +263,15 @@ func (p *paypalProvider) CreateCharge(ctx context.Context, cp payments.ChargePar
 	if err != nil {
 		return nil, fmt.Errorf("paypal CreateCharge: %w", err)
 	}
-	if statusCode >= 400 {
-		return nil, fmt.Errorf("paypal CreateCharge: HTTP %d: %s", statusCode, string(respBody))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("paypal CreateCharge: HTTP %d", statusCode)
 	}
 	var result struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("paypal CreateCharge decode: %w", err)
+		return nil, fmt.Errorf("paypal CreateCharge decode failed")
 	}
 	return &payments.Charge{
 		ID:       result.ID,
@@ -196,15 +290,15 @@ func (p *paypalProvider) CaptureCharge(ctx context.Context, chargeID string, _ i
 	if err != nil {
 		return nil, fmt.Errorf("paypal CaptureCharge: %w", err)
 	}
-	if statusCode >= 400 {
-		return nil, fmt.Errorf("paypal CaptureCharge: HTTP %d: %s", statusCode, string(respBody))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("paypal CaptureCharge: HTTP %d", statusCode)
 	}
 	var result struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("paypal CaptureCharge decode: %w", err)
+		return nil, fmt.Errorf("paypal CaptureCharge decode failed")
 	}
 	return &payments.Charge{
 		ID:     result.ID,
@@ -227,15 +321,15 @@ func (p *paypalProvider) RefundCharge(ctx context.Context, rp payments.RefundPar
 	if err != nil {
 		return nil, fmt.Errorf("paypal RefundCharge: %w", err)
 	}
-	if statusCode >= 400 {
-		return nil, fmt.Errorf("paypal RefundCharge: HTTP %d: %s", statusCode, string(respBody))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("paypal RefundCharge: HTTP %d", statusCode)
 	}
 	var result struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("paypal RefundCharge decode: %w", err)
+		return nil, fmt.Errorf("paypal RefundCharge decode failed")
 	}
 	return &payments.Refund{
 		ID:     result.ID,
@@ -264,15 +358,15 @@ func (p *paypalProvider) CreateSubscription(ctx context.Context, sp payments.Sub
 	if err != nil {
 		return nil, fmt.Errorf("paypal CreateSubscription: %w", err)
 	}
-	if statusCode >= 400 {
-		return nil, fmt.Errorf("paypal CreateSubscription: HTTP %d: %s", statusCode, string(respBody))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("paypal CreateSubscription: HTTP %d", statusCode)
 	}
 	var result struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("paypal CreateSubscription decode: %w", err)
+		return nil, fmt.Errorf("paypal CreateSubscription decode failed")
 	}
 	return &payments.Subscription{
 		ID:     result.ID,
@@ -282,12 +376,12 @@ func (p *paypalProvider) CreateSubscription(ctx context.Context, sp payments.Sub
 
 func (p *paypalProvider) CancelSubscription(ctx context.Context, subscriptionID string, _ bool) (*payments.Subscription, error) {
 	body := map[string]any{"reason": "User requested cancellation"}
-	respBody, statusCode, err := p.doJSON(ctx, "POST", "/v1/billing/subscriptions/"+subscriptionID+"/cancel", body)
+	_, statusCode, err := p.doJSON(ctx, "POST", "/v1/billing/subscriptions/"+subscriptionID+"/cancel", body)
 	if err != nil {
 		return nil, fmt.Errorf("paypal CancelSubscription: %w", err)
 	}
-	if statusCode >= 400 && statusCode != 204 {
-		return nil, fmt.Errorf("paypal CancelSubscription: HTTP %d: %s", statusCode, string(respBody))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("paypal CancelSubscription: HTTP %d", statusCode)
 	}
 	return &payments.Subscription{
 		ID:     subscriptionID,
@@ -303,15 +397,15 @@ func (p *paypalProvider) UpdateSubscription(ctx context.Context, subscriptionID 
 	if err != nil {
 		return nil, fmt.Errorf("paypal UpdateSubscription: %w", err)
 	}
-	if statusCode >= 400 {
-		return nil, fmt.Errorf("paypal UpdateSubscription: HTTP %d: %s", statusCode, string(respBody))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("paypal UpdateSubscription: HTTP %d", statusCode)
 	}
 	var result struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("paypal UpdateSubscription decode: %w", err)
+		return nil, fmt.Errorf("paypal UpdateSubscription decode failed")
 	}
 	if result.ID == "" {
 		result.ID = subscriptionID
@@ -343,8 +437,8 @@ func (p *paypalProvider) CreateCheckoutSession(ctx context.Context, cp payments.
 	if err != nil {
 		return nil, fmt.Errorf("paypal CreateCheckoutSession: %w", err)
 	}
-	if statusCode >= 400 {
-		return nil, fmt.Errorf("paypal CreateCheckoutSession: HTTP %d: %s", statusCode, string(respBody))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("paypal CreateCheckoutSession: HTTP %d", statusCode)
 	}
 	var result struct {
 		ID    string `json:"id"`
@@ -354,7 +448,7 @@ func (p *paypalProvider) CreateCheckoutSession(ctx context.Context, cp payments.
 		} `json:"links"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("paypal CreateCheckoutSession decode: %w", err)
+		return nil, fmt.Errorf("paypal CreateCheckoutSession decode failed")
 	}
 	approvalURL := ""
 	for _, link := range result.Links {
@@ -387,7 +481,7 @@ func (p *paypalProvider) VerifyWebhook(ctx context.Context, payload []byte, head
 	if err != nil {
 		return nil, fmt.Errorf("paypal VerifyWebhook: %w", err)
 	}
-	if statusCode >= 400 {
+	if statusCode < 200 || statusCode >= 300 {
 		return nil, payments.ErrWebhookInvalid
 	}
 	var verifyResult struct {
@@ -406,7 +500,7 @@ func (p *paypalProvider) VerifyWebhook(ctx context.Context, payload []byte, head
 		Resource  map[string]any `json:"resource"`
 	}
 	if err := json.Unmarshal(payload, &event); err != nil {
-		return nil, fmt.Errorf("paypal VerifyWebhook parse: %w", err)
+		return nil, fmt.Errorf("paypal VerifyWebhook parse failed")
 	}
 	return &payments.WebhookEvent{
 		ID:   event.ID,
@@ -439,8 +533,8 @@ func (p *paypalProvider) CreateTransfer(ctx context.Context, tp payments.Transfe
 	if err != nil {
 		return nil, fmt.Errorf("paypal CreateTransfer: %w", err)
 	}
-	if statusCode >= 400 {
-		return nil, fmt.Errorf("paypal CreateTransfer: HTTP %d: %s", statusCode, string(respBody))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("paypal CreateTransfer: HTTP %d", statusCode)
 	}
 	var result struct {
 		BatchHeader struct {
@@ -449,7 +543,7 @@ func (p *paypalProvider) CreateTransfer(ctx context.Context, tp payments.Transfe
 		} `json:"batch_header"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("paypal CreateTransfer decode: %w", err)
+		return nil, fmt.Errorf("paypal CreateTransfer decode failed")
 	}
 	return &payments.Transfer{
 		ID:     result.BatchHeader.PayoutBatchID,
@@ -483,8 +577,8 @@ func (p *paypalProvider) ListInvoices(ctx context.Context, lp payments.InvoiceLi
 	if err != nil {
 		return nil, fmt.Errorf("paypal ListInvoices: %w", err)
 	}
-	if statusCode >= 400 {
-		return nil, fmt.Errorf("paypal ListInvoices: HTTP %d: %s", statusCode, string(respBody))
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("paypal ListInvoices: HTTP %d", statusCode)
 	}
 	var result struct {
 		Items []struct {
@@ -500,7 +594,7 @@ func (p *paypalProvider) ListInvoices(ctx context.Context, lp payments.InvoiceLi
 		} `json:"items"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("paypal ListInvoices decode: %w", err)
+		return nil, fmt.Errorf("paypal ListInvoices decode failed")
 	}
 	var invoices []*payments.Invoice
 	for _, item := range result.Items {

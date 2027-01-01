@@ -24,22 +24,18 @@ func newTestStripeProvider(t *testing.T, handler http.HandlerFunc) (*stripeProvi
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
-	// Override Stripe backend to use the test server.
+	// Bind the provider directly to the test server, without global SDK state.
 	backend := stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{
 		URL:           stripe.String(srv.URL),
+		HTTPClient:    srv.Client(),
 		LeveledLogger: &stripe.LeveledLogger{Level: stripe.LevelNull},
 	})
-	stripe.SetBackend(stripe.APIBackend, backend)
-	t.Cleanup(func() {
-		stripe.SetBackend(stripe.APIBackend, nil)
-	})
-
 	p := &stripeProvider{
 		secretKey:       "sk_test_fake",
 		webhookSecret:   "whsec_test",
 		defaultCurrency: "usd",
+		backends:        stripe.Backends{API: backend},
 	}
-	stripe.Key = p.secretKey
 	return p, srv
 }
 

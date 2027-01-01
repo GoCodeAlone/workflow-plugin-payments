@@ -7,23 +7,17 @@ on:
 permissions:
   contents: read
 env:
-  GOPRIVATE: github.com/GoCodeAlone/*
   WFCTL_VALIDATE_VERSION: v0.51.2
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Configure Git for private repos
-        env:
-          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-        run: |
-          if [ -n "$RELEASES_TOKEN" ]; then
-            git config --global url."https://x-access-token:${RELEASES_TOKEN}@github.com/".insteadOf "https://github.com/"
-          fi
       - run: go test -race ./...
       - run: go vet ./...
 

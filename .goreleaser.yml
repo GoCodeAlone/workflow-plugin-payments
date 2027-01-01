@@ -15,7 +15,6 @@ builds:
     binary: workflow-plugin-payments
     env:
       - CGO_ENABLED=0
-      - GOPRIVATE=github.com/GoCodeAlone/*
     goos:
       - linux
       - darwin

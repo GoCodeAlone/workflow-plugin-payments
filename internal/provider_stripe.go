@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/GoCodeAlone/workflow-plugin-payments/payments"
 	stripe "github.com/stripe/stripe-go/v85"
@@ -43,16 +44,14 @@ type stripeProvider struct {
 	secretKey       string
 	webhookSecret   string
 	defaultCurrency string
-	backends        stripe.Backends // nil = use stripe global defaults
+	backends        stripe.Backends // instance-owned SDK backend; explicit test override
 }
 
 // newStripeProvider creates a Stripe provider from config.
 // secretKey is intentionally optional at init (deferred-config-init pattern):
 // the provider initialises successfully with an empty key and returns
 // payments.ErrStripeKeyMissing on Stripe API calls that require secretKey.
-// Callers must supply secretKey before making live API requests.  This is a
-// stopgap; the proper fix is setting the STRIPE_SECRET_KEY env var on the
-// deployment.
+// Callers must supply secretKey before making live API requests.
 func newStripeProvider(config map[string]any) (*stripeProvider, error) {
 	secretKey, _ := config["secretKey"].(string)
 	if secretKey == "" {
@@ -76,19 +75,8 @@ func newStripeProvider(config map[string]any) (*stripeProvider, error) {
 		secretKey:       secretKey,
 		webhookSecret:   webhookSecret,
 		defaultCurrency: defaultCurrency,
+		backends:        stripe.Backends{API: newStripeAPIBackend()},
 	}, nil
-}
-
-// key returns a stripe.Params with the secret key set.
-func (p *stripeProvider) params() *stripe.Params {
-	params := &stripe.Params{}
-	params.SetStripeAccount("") // clear any connected account
-	return params
-}
-
-// setKey sets the global stripe key for the call.
-func (p *stripeProvider) setKey() {
-	stripe.Key = p.secretKey
 }
 
 // checkKey returns payments.ErrStripeKeyMissing if the provider was initialised
@@ -100,25 +88,37 @@ func (p *stripeProvider) checkKey() error {
 	return nil
 }
 
-// backendFor returns the configured backend for the given API, or nil to use default.
-func (p *stripeProvider) backendFor(api stripe.SupportedBackend) stripe.Backend {
-	if p.backends.API != nil && api == stripe.APIBackend {
+// newStripeAPIBackend preserves the pinned SDK's default HTTP timeout while
+// owning the HTTP client explicitly. A nil HTTPClient would inherit the
+// mutable package client set by stripe.SetHTTPClient.
+func newStripeAPIBackend() stripe.Backend {
+	return stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{
+		HTTPClient: &http.Client{Timeout: 80 * time.Second},
+	})
+}
+
+// apiBackend returns the instance's explicit SDK transport. Direct internal
+// fixtures without one receive a fresh SDK backend, never the mutable package
+// backend. Resource-specific clients bind this backend and this provider's
+// key; package-level client functions must not be used.
+func (p *stripeProvider) apiBackend() stripe.Backend {
+	if p.backends.API != nil {
 		return p.backends.API
 	}
-	return nil
+	return newStripeAPIBackend()
 }
 
 func (p *stripeProvider) CreateCharge(ctx context.Context, cp payments.ChargeParams) (*payments.Charge, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	currency := cp.Currency
 	if currency == "" {
 		currency = p.defaultCurrency
 	}
 
 	params := &stripe.PaymentIntentParams{
+		Params:      stripe.Params{Context: ctx},
 		Amount:      stripe.Int64(cp.Amount),
 		Currency:    stripe.String(currency),
 		Description: stripe.String(cp.Description),
@@ -135,7 +135,8 @@ func (p *stripeProvider) CreateCharge(ctx context.Context, cp payments.ChargePar
 		params.AddMetadata(k, v)
 	}
 
-	pi, err := paymentintent.New(params)
+	client := paymentintent.Client{B: p.apiBackend(), Key: p.secretKey}
+	pi, err := client.New(params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe CreateCharge: %w", err)
 	}
@@ -198,10 +199,7 @@ func (p *stripeProvider) CreateStablecoinDepositIntent(ctx context.Context, sp p
 		params.AddMetadata(k, v)
 	}
 
-	client := paymentintent.Client{B: p.backendFor(stripe.APIBackend), Key: p.secretKey}
-	if client.B == nil {
-		client.B = stripe.GetBackend(stripe.APIBackend)
-	}
+	client := paymentintent.Client{B: p.apiBackend(), Key: p.secretKey}
 	pi, err := client.New(params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe CreateStablecoinDepositIntent: %w", err)
@@ -303,16 +301,16 @@ func stripeStablecoinDepositAddresses(pi *stripe.PaymentIntent, stablecoin strin
 	return addresses, nil
 }
 
-func (p *stripeProvider) CaptureCharge(_ context.Context, chargeID string, amount int64) (*payments.Charge, error) {
+func (p *stripeProvider) CaptureCharge(ctx context.Context, chargeID string, amount int64) (*payments.Charge, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
-	params := &stripe.PaymentIntentCaptureParams{}
+	params := &stripe.PaymentIntentCaptureParams{Params: stripe.Params{Context: ctx}}
 	if amount > 0 {
 		params.AmountToCapture = stripe.Int64(amount)
 	}
-	pi, err := paymentintent.Capture(chargeID, params)
+	client := paymentintent.Client{B: p.apiBackend(), Key: p.secretKey}
+	pi, err := client.Capture(chargeID, params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe CaptureCharge: %w", err)
 	}
@@ -323,12 +321,12 @@ func (p *stripeProvider) CaptureCharge(_ context.Context, chargeID string, amoun
 	}, nil
 }
 
-func (p *stripeProvider) RefundCharge(_ context.Context, rp payments.RefundParams) (*payments.Refund, error) {
+func (p *stripeProvider) RefundCharge(ctx context.Context, rp payments.RefundParams) (*payments.Refund, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	params := &stripe.RefundParams{
+		Params:        stripe.Params{Context: ctx},
 		PaymentIntent: stripe.String(rp.ChargeID),
 	}
 	if rp.Amount > 0 {
@@ -337,7 +335,8 @@ func (p *stripeProvider) RefundCharge(_ context.Context, rp payments.RefundParam
 	if rp.Reason != "" {
 		params.Reason = stripe.String(rp.Reason)
 	}
-	re, err := refund.New(params)
+	client := refund.Client{B: p.apiBackend(), Key: p.secretKey}
+	re, err := client.New(params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe RefundCharge: %w", err)
 	}
@@ -348,16 +347,16 @@ func (p *stripeProvider) RefundCharge(_ context.Context, rp payments.RefundParam
 	}, nil
 }
 
-func (p *stripeProvider) EnsureCustomer(_ context.Context, cp payments.CustomerParams) (*payments.Customer, error) {
+func (p *stripeProvider) EnsureCustomer(ctx context.Context, cp payments.CustomerParams) (*payments.Customer, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	// Search for existing customer by email.
-	listParams := &stripe.CustomerListParams{}
+	client := customer.Client{B: p.apiBackend(), Key: p.secretKey}
+	listParams := &stripe.CustomerListParams{ListParams: stripe.ListParams{Context: ctx}}
 	listParams.Filters.AddFilter("email", "", cp.Email)
 	listParams.Limit = stripe.Int64(1)
-	it := customer.List(listParams)
+	it := client.List(listParams)
 	for it.Next() {
 		c := it.Customer()
 		return &payments.Customer{
@@ -372,13 +371,14 @@ func (p *stripeProvider) EnsureCustomer(_ context.Context, cp payments.CustomerP
 
 	// Create new customer.
 	newParams := &stripe.CustomerParams{
-		Email: stripe.String(cp.Email),
-		Name:  stripe.String(cp.Name),
+		Params: stripe.Params{Context: ctx},
+		Email:  stripe.String(cp.Email),
+		Name:   stripe.String(cp.Name),
 	}
 	for k, v := range cp.Metadata {
 		newParams.AddMetadata(k, v)
 	}
-	c, err := customer.New(newParams)
+	c, err := client.New(newParams)
 	if err != nil {
 		return nil, fmt.Errorf("stripe EnsureCustomer create: %w", err)
 	}
@@ -389,11 +389,10 @@ func (p *stripeProvider) EnsureCustomer(_ context.Context, cp payments.CustomerP
 	}, nil
 }
 
-func (p *stripeProvider) CreateSubscription(_ context.Context, sp payments.SubscriptionParams) (*payments.Subscription, error) {
+func (p *stripeProvider) CreateSubscription(ctx context.Context, sp payments.SubscriptionParams) (*payments.Subscription, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	// Two pricing modes:
 	//   - sp.PriceID set: reference an existing provider Price.
 	//   - sp.PriceID empty: create an inline price_data from Amount + Currency + Interval.
@@ -415,13 +414,15 @@ func (p *stripeProvider) CreateSubscription(_ context.Context, sp payments.Subsc
 		return nil, fmt.Errorf("stripe CreateSubscription: requires price_id or (amount + currency + interval)")
 	}
 	params := &stripe.SubscriptionParams{
+		Params:   stripe.Params{Context: ctx},
 		Customer: stripe.String(sp.CustomerID),
 		Items:    []*stripe.SubscriptionItemsParams{item},
 	}
 	for k, v := range sp.Metadata {
 		params.AddMetadata(k, v)
 	}
-	sub, err := subscription.New(params)
+	client := subscription.Client{B: p.apiBackend(), Key: p.secretKey}
+	sub, err := client.New(params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe CreateSubscription: %w", err)
 	}
@@ -431,16 +432,17 @@ func (p *stripeProvider) CreateSubscription(_ context.Context, sp payments.Subsc
 	}, nil
 }
 
-func (p *stripeProvider) CancelSubscription(_ context.Context, subscriptionID string, cancelAtPeriodEnd bool) (*payments.Subscription, error) {
+func (p *stripeProvider) CancelSubscription(ctx context.Context, subscriptionID string, cancelAtPeriodEnd bool) (*payments.Subscription, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
+	client := subscription.Client{B: p.apiBackend(), Key: p.secretKey}
 	if cancelAtPeriodEnd {
 		params := &stripe.SubscriptionParams{
+			Params:            stripe.Params{Context: ctx},
 			CancelAtPeriodEnd: stripe.Bool(true),
 		}
-		sub, err := subscription.Update(subscriptionID, params)
+		sub, err := client.Update(subscriptionID, params)
 		if err != nil {
 			return nil, fmt.Errorf("stripe CancelSubscription (at period end): %w", err)
 		}
@@ -449,7 +451,7 @@ func (p *stripeProvider) CancelSubscription(_ context.Context, subscriptionID st
 			Status: string(sub.Status),
 		}, nil
 	}
-	sub, err := subscription.Cancel(subscriptionID, nil)
+	sub, err := client.Cancel(subscriptionID, &stripe.SubscriptionCancelParams{Params: stripe.Params{Context: ctx}})
 	if err != nil {
 		return nil, fmt.Errorf("stripe CancelSubscription: %w", err)
 	}
@@ -459,15 +461,15 @@ func (p *stripeProvider) CancelSubscription(_ context.Context, subscriptionID st
 	}, nil
 }
 
-func (p *stripeProvider) UpdateSubscription(_ context.Context, subscriptionID string, up payments.SubscriptionUpdateParams) (*payments.Subscription, error) {
+func (p *stripeProvider) UpdateSubscription(ctx context.Context, subscriptionID string, up payments.SubscriptionUpdateParams) (*payments.Subscription, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
-	params := &stripe.SubscriptionParams{}
+	client := subscription.Client{B: p.apiBackend(), Key: p.secretKey}
+	params := &stripe.SubscriptionParams{Params: stripe.Params{Context: ctx}}
 	if up.PriceID != "" {
 		// Retrieve current subscription to get item ID.
-		existing, err := subscription.Get(subscriptionID, nil)
+		existing, err := client.Get(subscriptionID, &stripe.SubscriptionParams{Params: stripe.Params{Context: ctx}})
 		if err != nil {
 			return nil, fmt.Errorf("stripe UpdateSubscription get: %w", err)
 		}
@@ -483,7 +485,7 @@ func (p *stripeProvider) UpdateSubscription(_ context.Context, subscriptionID st
 	for k, v := range up.Metadata {
 		params.AddMetadata(k, v)
 	}
-	sub, err := subscription.Update(subscriptionID, params)
+	sub, err := client.Update(subscriptionID, params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe UpdateSubscription: %w", err)
 	}
@@ -493,11 +495,10 @@ func (p *stripeProvider) UpdateSubscription(_ context.Context, subscriptionID st
 	}, nil
 }
 
-func (p *stripeProvider) CreateCheckoutSession(_ context.Context, cp payments.CheckoutParams) (*payments.CheckoutSession, error) {
+func (p *stripeProvider) CreateCheckoutSession(ctx context.Context, cp payments.CheckoutParams) (*payments.CheckoutSession, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	mode := cp.Mode
 	if mode == "" {
 		mode = "subscription"
@@ -507,6 +508,7 @@ func (p *stripeProvider) CreateCheckoutSession(_ context.Context, cp payments.Ch
 		return nil, err
 	}
 	params := &stripe.CheckoutSessionParams{
+		Params:     stripe.Params{Context: ctx},
 		Mode:       stripe.String(mode),
 		SuccessURL: stripe.String(cp.SuccessURL),
 		CancelURL:  stripe.String(cp.CancelURL),
@@ -529,7 +531,8 @@ func (p *stripeProvider) CreateCheckoutSession(_ context.Context, cp payments.Ch
 			params.SubscriptionData.AddMetadata(k, v)
 		}
 	}
-	sess, err := checkoutsession.New(params)
+	client := checkoutsession.Client{B: p.apiBackend(), Key: p.secretKey}
+	sess, err := client.New(params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe CreateCheckoutSession: %w", err)
 	}
@@ -574,16 +577,17 @@ func checkoutLineItem(cp payments.CheckoutParams, mode string) (*stripe.Checkout
 	}, nil
 }
 
-func (p *stripeProvider) CreatePortalSession(_ context.Context, customerID, returnURL string) (*payments.PortalSession, error) {
+func (p *stripeProvider) CreatePortalSession(ctx context.Context, customerID, returnURL string) (*payments.PortalSession, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	params := &stripe.BillingPortalSessionParams{
+		Params:    stripe.Params{Context: ctx},
 		Customer:  stripe.String(customerID),
 		ReturnURL: stripe.String(returnURL),
 	}
-	sess, err := session.New(params)
+	client := session.Client{B: p.apiBackend(), Key: p.secretKey}
+	sess, err := client.New(params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe CreatePortalSession: %w", err)
 	}
@@ -626,12 +630,12 @@ func stripeMetadata(data map[string]any) map[string]string {
 	return metadata
 }
 
-func (p *stripeProvider) CreateTransfer(_ context.Context, tp payments.TransferParams) (*payments.Transfer, error) {
+func (p *stripeProvider) CreateTransfer(ctx context.Context, tp payments.TransferParams) (*payments.Transfer, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	params := &stripe.TransferParams{
+		Params:      stripe.Params{Context: ctx},
 		Amount:      stripe.Int64(tp.Amount),
 		Currency:    stripe.String(tp.Currency),
 		Destination: stripe.String(tp.DestinationAccountID),
@@ -642,7 +646,8 @@ func (p *stripeProvider) CreateTransfer(_ context.Context, tp payments.TransferP
 	for k, v := range tp.Metadata {
 		params.AddMetadata(k, v)
 	}
-	t, err := transfer.New(params)
+	client := transfer.Client{B: p.apiBackend(), Key: p.secretKey}
+	t, err := client.New(params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe CreateTransfer: %w", err)
 	}
@@ -652,12 +657,12 @@ func (p *stripeProvider) CreateTransfer(_ context.Context, tp payments.TransferP
 	}, nil
 }
 
-func (p *stripeProvider) CreatePayout(_ context.Context, pp payments.PayoutParams) (*payments.Payout, error) {
+func (p *stripeProvider) CreatePayout(ctx context.Context, pp payments.PayoutParams) (*payments.Payout, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	params := &stripe.PayoutParams{
+		Params:      stripe.Params{Context: ctx},
 		Amount:      stripe.Int64(pp.Amount),
 		Currency:    stripe.String(pp.Currency),
 		Description: stripe.String(pp.Description),
@@ -665,7 +670,8 @@ func (p *stripeProvider) CreatePayout(_ context.Context, pp payments.PayoutParam
 	if pp.DestinationBankID != "" {
 		params.Destination = stripe.String(pp.DestinationBankID)
 	}
-	po, err := payout.New(params)
+	client := payout.Client{B: p.apiBackend(), Key: p.secretKey}
+	po, err := client.New(params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe CreatePayout: %w", err)
 	}
@@ -675,12 +681,11 @@ func (p *stripeProvider) CreatePayout(_ context.Context, pp payments.PayoutParam
 	}, nil
 }
 
-func (p *stripeProvider) ListInvoices(_ context.Context, lp payments.InvoiceListParams) ([]*payments.Invoice, error) {
+func (p *stripeProvider) ListInvoices(ctx context.Context, lp payments.InvoiceListParams) ([]*payments.Invoice, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
-	params := &stripe.InvoiceListParams{}
+	params := &stripe.InvoiceListParams{ListParams: stripe.ListParams{Context: ctx}}
 	if lp.CustomerID != "" {
 		params.Customer = stripe.String(lp.CustomerID)
 	}
@@ -692,7 +697,8 @@ func (p *stripeProvider) ListInvoices(_ context.Context, lp payments.InvoiceList
 	}
 
 	var invoices []*payments.Invoice
-	it := invoice.List(params)
+	client := invoice.Client{B: p.apiBackend(), Key: p.secretKey}
+	it := client.List(params)
 	for it.Next() {
 		inv := it.Invoice()
 		customerID := ""
@@ -714,15 +720,16 @@ func (p *stripeProvider) ListInvoices(_ context.Context, lp payments.InvoiceList
 	return invoices, nil
 }
 
-func (p *stripeProvider) AttachPaymentMethod(_ context.Context, customerID, paymentMethodID string) (*payments.PaymentMethod, error) {
+func (p *stripeProvider) AttachPaymentMethod(ctx context.Context, customerID, paymentMethodID string) (*payments.PaymentMethod, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	params := &stripe.PaymentMethodAttachParams{
+		Params:   stripe.Params{Context: ctx},
 		Customer: stripe.String(customerID),
 	}
-	pm, err := paymentmethod.Attach(paymentMethodID, params)
+	client := paymentmethod.Client{B: p.apiBackend(), Key: p.secretKey}
+	pm, err := client.Attach(paymentMethodID, params)
 	if err != nil {
 		return nil, fmt.Errorf("stripe AttachPaymentMethod: %w", err)
 	}
@@ -733,19 +740,20 @@ func (p *stripeProvider) AttachPaymentMethod(_ context.Context, customerID, paym
 	}, nil
 }
 
-func (p *stripeProvider) ListPaymentMethods(_ context.Context, customerID, pmType string) ([]*payments.PaymentMethod, error) {
+func (p *stripeProvider) ListPaymentMethods(ctx context.Context, customerID, pmType string) ([]*payments.PaymentMethod, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
-	p.setKey()
 	params := &stripe.PaymentMethodListParams{
-		Customer: stripe.String(customerID),
+		ListParams: stripe.ListParams{Context: ctx},
+		Customer:   stripe.String(customerID),
 	}
 	if pmType != "" {
 		params.Type = stripe.String(pmType)
 	}
 	var methods []*payments.PaymentMethod
-	it := paymentmethod.List(params)
+	client := paymentmethod.Client{B: p.apiBackend(), Key: p.secretKey}
+	it := client.List(params)
 	for it.Next() {
 		pm := it.PaymentMethod()
 		methods = append(methods, &payments.PaymentMethod{
@@ -790,10 +798,8 @@ func (p *stripeProvider) CalculateFees(amount int64, _ string, platformFeePercen
 // Events are sort+dedup+lowercased before equality so reorder/duplicate
 // in the requested list does not register as drift.
 //
-// Per-call clients use p.backendFor(stripe.APIBackend) so injected test
-// backends are honored; fall back to a freshly-resolved package backend
-// when no test override is configured.
-func (p *stripeProvider) WebhookEndpointEnsure(_ context.Context, in payments.WebhookEndpointEnsureParams) (*payments.WebhookEndpointEnsureResult, error) {
+// All operations share the invocation's explicit instance backend and key.
+func (p *stripeProvider) WebhookEndpointEnsure(ctx context.Context, in payments.WebhookEndpointEnsureParams) (*payments.WebhookEndpointEnsureResult, error) {
 	if err := p.checkKey(); err != nil {
 		return nil, err
 	}
@@ -815,7 +821,7 @@ func (p *stripeProvider) WebhookEndpointEnsure(_ context.Context, in payments.We
 	wantEvents := normalizeWebhookEvents(in.Events)
 	client := p.webhookEndpointClient()
 
-	existing, err := findWebhookByURL(client, in.URL)
+	existing, err := findWebhookByURL(ctx, client, in.URL)
 	if err != nil {
 		return nil, fmt.Errorf("list webhook endpoints: %w", err)
 	}
@@ -823,16 +829,16 @@ func (p *stripeProvider) WebhookEndpointEnsure(_ context.Context, in payments.We
 	switch mode {
 	case webhookEnsureModeReplace:
 		if existing != nil {
-			if _, err := client.Del(existing.ID, nil); err != nil {
+			if _, err := client.Del(existing.ID, &stripe.WebhookEndpointParams{Params: stripe.Params{Context: ctx}}); err != nil {
 				return nil, fmt.Errorf("delete existing endpoint %s for replace: %w", existing.ID, err)
 			}
 			log.Printf("payments-plugin: rotated webhook endpoint id=%s url=%s", existing.ID, in.URL)
 		}
-		return createWebhookEndpoint(client, in, wantEvents)
+		return createWebhookEndpoint(ctx, client, in, wantEvents)
 
 	case webhookEnsureModeEnsure:
 		if existing == nil {
-			return createWebhookEndpoint(client, in, wantEvents)
+			return createWebhookEndpoint(ctx, client, in, wantEvents)
 		}
 		gotEvents := normalizeWebhookEvents(existing.EnabledEvents)
 		if webhookEventsEqual(wantEvents, gotEvents) {
@@ -844,6 +850,7 @@ func (p *stripeProvider) WebhookEndpointEnsure(_ context.Context, in payments.We
 			}, nil
 		}
 		params := &stripe.WebhookEndpointParams{
+			Params:        stripe.Params{Context: ctx},
 			EnabledEvents: stripeStringSlice(wantEvents),
 		}
 		if in.Description != "" {
@@ -863,18 +870,13 @@ func (p *stripeProvider) WebhookEndpointEnsure(_ context.Context, in payments.We
 	return nil, fmt.Errorf("webhook ensure: unreachable mode %q", mode)
 }
 
-// webhookEndpointClient builds a Client honoring any injected test backend,
-// falling back to the stripe-go default backend when none is configured.
+// webhookEndpointClient binds the configured provider account and API backend.
 func (p *stripeProvider) webhookEndpointClient() webhookendpoint.Client {
-	be := p.backendFor(stripe.APIBackend)
-	if be == nil {
-		be = stripe.GetBackend(stripe.APIBackend)
-	}
-	return webhookendpoint.Client{B: be, Key: p.secretKey}
+	return webhookendpoint.Client{B: p.apiBackend(), Key: p.secretKey}
 }
 
-func findWebhookByURL(client webhookendpoint.Client, url string) (*stripe.WebhookEndpoint, error) {
-	listParams := &stripe.WebhookEndpointListParams{}
+func findWebhookByURL(ctx context.Context, client webhookendpoint.Client, url string) (*stripe.WebhookEndpoint, error) {
+	listParams := &stripe.WebhookEndpointListParams{ListParams: stripe.ListParams{Context: ctx}}
 	listParams.Limit = stripe.Int64(100)
 	iter := client.List(listParams)
 	for iter.Next() {
@@ -889,8 +891,9 @@ func findWebhookByURL(client webhookendpoint.Client, url string) (*stripe.Webhoo
 	return nil, nil
 }
 
-func createWebhookEndpoint(client webhookendpoint.Client, in payments.WebhookEndpointEnsureParams, events []string) (*payments.WebhookEndpointEnsureResult, error) {
+func createWebhookEndpoint(ctx context.Context, client webhookendpoint.Client, in payments.WebhookEndpointEnsureParams, events []string) (*payments.WebhookEndpointEnsureResult, error) {
 	params := &stripe.WebhookEndpointParams{
+		Params:        stripe.Params{Context: ctx},
 		URL:           stripe.String(in.URL),
 		EnabledEvents: stripeStringSlice(events),
 	}

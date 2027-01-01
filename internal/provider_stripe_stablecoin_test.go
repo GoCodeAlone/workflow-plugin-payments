@@ -67,10 +67,7 @@ func TestStripeCreateStablecoinDepositIntentRejectsIncompleteEvidence(t *testing
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := &stablecoinEvidenceBackend{response: stablecoinEvidenceResponse(tc.raw)}
-			previousBackend, previousKey := stripe.GetBackend(stripe.APIBackend), stripe.Key
-			stripe.SetBackend(stripe.APIBackend, backend)
-			t.Cleanup(func() { stripe.SetBackend(stripe.APIBackend, previousBackend); stripe.Key = previousKey })
-			p := &stripeProvider{secretKey: "sk_test_fake", defaultCurrency: "usd"}
+			p := &stripeProvider{secretKey: "sk_test_fake", defaultCurrency: "usd", backends: stripe.Backends{API: backend}}
 			intent, err := p.CreateStablecoinDepositIntent(context.Background(), payments.StablecoinDepositIntentParams{
 				Amount: 5000, Networks: []string{"base"}, Stablecoin: "usdc",
 			})
@@ -94,10 +91,7 @@ func TestStripeCreateStablecoinDepositIntentRejectsIncompleteEvidence(t *testing
 
 func TestStripeCreateStablecoinDepositIntentPreservesValidEvidence(t *testing.T) {
 	backend := &stablecoinEvidenceBackend{response: stablecoinEvidenceResponse([]byte(`{"next_action":{"crypto_display_details":{"deposit_addresses":{"solana":{"address":"solana_address","supported_tokens":[{"token_currency":"usdc","token_contract_address":"solana_token"}]},"base":{"address":"base_address","supported_tokens":[{"token_currency":"USDC","token_contract_address":"base_token"}]}}}}}`))}
-	previousBackend, previousKey := stripe.GetBackend(stripe.APIBackend), stripe.Key
-	stripe.SetBackend(stripe.APIBackend, backend)
-	t.Cleanup(func() { stripe.SetBackend(stripe.APIBackend, previousBackend); stripe.Key = previousKey })
-	p := &stripeProvider{secretKey: "sk_test_fake", defaultCurrency: "usd"}
+	p := &stripeProvider{secretKey: "sk_test_fake", defaultCurrency: "usd", backends: stripe.Backends{API: backend}}
 	intent, err := p.CreateStablecoinDepositIntent(context.Background(), payments.StablecoinDepositIntentParams{Amount: 5000, Networks: []string{"base", "solana"}})
 	if err != nil {
 		t.Fatal(err)

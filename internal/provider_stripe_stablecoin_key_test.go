@@ -31,7 +31,7 @@ func TestStripeCreateStablecoinDepositIntentUsesOwnKeyWithoutChangingGlobal(t *t
 	stripe.Key = globalKey
 
 	for _, key := range []string{"sk_test_provider_a", "sk_test_provider_b"} {
-		provider := &stripeProvider{secretKey: key, defaultCurrency: "usd"}
+		provider := &stripeProvider{secretKey: key, defaultCurrency: "usd", backends: stripe.Backends{API: backend}}
 		intent, err := provider.CreateStablecoinDepositIntent(context.Background(), payments.StablecoinDepositIntentParams{Amount: 5000, Networks: []string{"base"}})
 		if err != nil {
 			t.Fatal(err)

@@ -3,27 +3,53 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/GoCodeAlone/workflow-plugin-payments/payments"
 )
 
+// paypalLoopbackTransport exists only in tests. The provider request must
+// still select its trusted production-configured sandbox origin. Connect the
+// test request to an owned TLS listener using its test-only trust store.
+type paypalLoopbackTransport struct {
+	listener  *url.URL
+	transport http.RoundTripper
+}
+
+func (t paypalLoopbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != "https" || req.URL.Host != "api-m.sandbox.paypal.com" || req.URL.User != nil {
+		return nil, fmt.Errorf("test transport refused non-sandbox origin")
+	}
+	clone := req.Clone(req.Context())
+	endpoint := *req.URL
+	endpoint.Scheme = t.listener.Scheme
+	endpoint.Host = t.listener.Host
+	clone.URL = &endpoint
+	return t.transport.RoundTrip(clone)
+}
+
 func newTestPayPalProvider(t *testing.T, handler http.HandlerFunc) (*paypalProvider, *httptest.Server) {
 	t.Helper()
-	srv := httptest.NewServer(handler)
+	srv := httptest.NewTLSServer(handler)
 	t.Cleanup(srv.Close)
 
 	p, err := newPayPalProvider(map[string]any{
 		"client_id":     "test_client_id",
 		"client_secret": "test_secret",
-		"_baseURL":      srv.URL,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	listener, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.httpClient.Transport = paypalLoopbackTransport{listener: listener, transport: srv.Client().Transport}
 	return p, srv
 }
 

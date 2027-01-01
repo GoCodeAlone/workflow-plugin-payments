@@ -3,8 +3,11 @@ package internal
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/GoCodeAlone/workflow-plugin-payments/payments"
 )
 
 func TestCLI_RejectsMissingURL(t *testing.T) {
@@ -49,18 +52,23 @@ func TestCLI_RejectsMissingAPIKeyEnv(t *testing.T) {
 }
 
 func TestCLI_HappyPath_PrintsJSONResult(t *testing.T) {
-	// Wire the test stripe HTTP server so webhookendpoint.New hits it.
+	// Inject the test provider using the CLI's instance-local factory seam.
 	h := newStripeWebhookHandler()
-	_, _ = newTestStripeProvider(t, h.handler(t))
+	p, _ := newTestStripeProvider(t, h.handler(t))
 	t.Setenv("STRIPE_SECRET_KEY", "sk_test_fake")
 
 	var stdout, stderr bytes.Buffer
-	rc := runCLI([]string{
+	rc := runCLIWithProvider([]string{
 		"payments", "webhook", "ensure",
 		"--url", "https://example.com/api/v1/webhooks/stripe/issuing",
 		"--events", "issuing_authorization.request,issuing_card.updated",
 		"--description", "Test webhook",
-	}, &stdout, &stderr)
+	}, &stdout, &stderr, func(name, key string) (payments.PaymentProvider, error) {
+		if name != "stripe" || key != p.secretKey {
+			return nil, fmt.Errorf("unexpected fixture provider identity")
+		}
+		return p, nil
+	})
 	if rc != 0 {
 		t.Fatalf("expected exit 0, got %d (stderr=%q)", rc, stderr.String())
 	}
@@ -109,16 +117,21 @@ func TestCLI_ReplaceModePropagates(t *testing.T) {
 		"livemode":       false,
 		"status":         "enabled",
 	}
-	_, _ = newTestStripeProvider(t, h.handler(t))
+	p, _ := newTestStripeProvider(t, h.handler(t))
 	t.Setenv("STRIPE_SECRET_KEY", "sk_test_fake")
 
 	var stdout, stderr bytes.Buffer
-	rc := runCLI([]string{
+	rc := runCLIWithProvider([]string{
 		"payments", "webhook", "ensure",
 		"--url", "https://example.com/api/v1/webhooks/stripe/issuing",
 		"--events", "a",
 		"--mode", "replace",
-	}, &stdout, &stderr)
+	}, &stdout, &stderr, func(name, key string) (payments.PaymentProvider, error) {
+		if name != "stripe" || key != p.secretKey {
+			return nil, fmt.Errorf("unexpected fixture provider identity")
+		}
+		return p, nil
+	})
 	if rc != 0 {
 		t.Fatalf("expected exit 0, got %d (stderr=%q)", rc, stderr.String())
 	}

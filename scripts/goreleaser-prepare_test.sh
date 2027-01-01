@@ -26,15 +26,32 @@ check_setup() {
   [[ "$(grep -Fc "$base-$expr/wfctl" "$file")" == "$uses" ]]
 }
 check_setup "$ci" VALIDATE v0.51.2 817521c665fd1e721f0e129df2aad6189da53c10dcd84b755f1c6430079a2974 1
-check_setup "$release" PUBLISH v0.63.2 046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0 3
 check_setup "$release" PREPARE v0.20.1 "$linux_x64" 1
 grep -Fxq "          WFCTL_PREPARE_BIN: $base-\${{ env.WFCTL_PREPARE_VERSION }}/wfctl" "$release"
 validate="\"$base-\${{ env.WFCTL_VALIDATE_VERSION }}/wfctl\""
-publish="\"$base-\${{ env.WFCTL_PUBLISH_VERSION }}/wfctl\""
+# The modern publish verifier is independently pinned; the legacy validator
+# must still use the exact older setup and binary above.
+publish_setup=GoCodeAlone/setup-wfctl@4e13a33aa45854f7f457847b02c6ee86e1e51ea0
+publish_sha=a0cb54574ef42b6beed88f2b70fb9cb01bd29f8579b0bb6e44b49d626051b8a4
+grep -Fxq "      WFCTL_SHA256: $publish_sha" "$release"
+grep -A6 -F "uses: $publish_setup " "$release" > publish-settings
+grep -Fxq '          version: v0.104.0' publish-settings
+grep -Fxq '          install-dir: ${{ runner.temp }}/payments-wfctl-${{ github.run_id }}-${{ github.run_attempt }}' publish-settings
+grep -Fxq '          expected-sha256: ${{ env.WFCTL_SHA256 }}' publish-settings
+grep -Fxq "          use-cache: 'false'" publish-settings
+grep -Fxq '          skip-update: true' publish-settings
+[[ "$(grep -Fxc '          WFCTL_BIN="$RUNNER_TEMP/payments-wfctl-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/wfctl"' "$release")" == 2 ]]
+publish='"$WFCTL_BIN"'
 tag_check="plugin validate-contract --for-publish --tag \"\$GITHUB_REF_NAME\""
 grep -Fxq "          $validate plugin validate --file plugin.json --strict-contracts" "$ci"
 grep -Fxq "          $publish $tag_check ." "$release"
-grep -Fxq "          $publish plugin verify-capabilities --binary \"\$BIN\" ." "$release"
+grep -Fxq '          "$WFCTL_BIN" plugin verify-capabilities --binary "$root/$native" .' "$release"
+grep -Fxq '          "$WFCTL_BIN" plugin verify-release-archives --plan dist/release-custody/plan.json . > dist/release-custody/proof.json' "$release"
+grep -Fxq '          [[ -n "$native" ]]' "$release"
+if grep -Fq 'gh release edit' "$release"; then
+  echo 'release workflow must not publish its own draft' >&2
+  exit 1
+fi
 grep -Fxq "          $publish $tag_check --release-dir . ." "$release"
 grep -Fq 'bash scripts/goreleaser-prepare.sh {{ .Version }}' "$root/.goreleaser.yml"
 

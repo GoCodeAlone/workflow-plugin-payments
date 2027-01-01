@@ -1,0 +1,319 @@
+name: Temporary archive snapshot qualification
+
+# Qualification only. Remove this workflow with the reviewed adoption or
+# close its draft without merging. It grants no release/publication authority.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/archive-snapshot-qualification.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: payments-archive-snapshot-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOTOOLCHAIN: local
+      GOENV: 'off'
+      GOWORK: 'off'
+      GOAUTH: 'off'
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+      GOPRIVATE: ''
+      GONOPROXY: none
+      GONOSUMDB: none
+      GOVCS: '*:off'
+      GOFLAGS: -mod=readonly
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_CONFIG_NOSYSTEM: '1'
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.27.2'
+          cache: false
+      - name: Build and verify the actual nonpublishing snapshot
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Isolate the snapshot's Git commands, not checkout action cleanup.
+          export GIT_CONFIG_GLOBAL=/dev/null
+          umask 022
+          [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ && "$EXPECTED_BASE" == e483946a0f4df61b4c1d2258ff29e31b7eb4949a ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$EXPECTED_HEAD $EXPECTED_BASE"
+          test "$(git rev-parse "$EXPECTED_BASE^{tree}")" = 07009037495b0b1516ef9a84c00f319a67e277e8
+          test "$(git diff --name-status "$EXPECTED_BASE" HEAD)" = $'A\t.github/workflows/archive-snapshot-qualification.yml'
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain)"
+          # GitHub's external signed-head readback is the signature authority;
+          # this runner checks the exact supplied head/base and file delta.
+          test "$(go version | awk '{print $3}')" = go1.27.2
+          test "$(uname -s)/$(uname -m)" = Linux/x86_64
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" && -O "$RUNNER_TEMP" ]]
+          test "$(realpath -- "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          owned=$(mktemp -d "$RUNNER_TEMP/payments-snapshot.XXXXXXXX")
+          chmod 0700 "$owned"
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            cd "$RUNNER_TEMP"
+            [[ "$owned" == "$RUNNER_TEMP"/payments-snapshot.* && -d "$owned" && ! -L "$owned" && -O "$owned" ]] || exit 1
+            chmod -R u+w "$owned"
+            rm -rf -- "$owned"
+            test ! -e "$owned"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          storage() {
+            local avail
+            avail=$(df -Pk "$owned" | awk 'NR==2 {print $4}')
+            [[ "$avail" =~ ^[0-9]+$ && "$avail" -ge "$1" ]]
+            printf 'snapshot available KiB: %s\n' "$avail"
+          }
+          # Four cross-compiled targets, module ZIP/extract/cache and tools.
+          # Checkpoints, not a continuous disk quota. Fail on undersized
+          # storage; do not prune shared data.
+          storage 12582912
+          mkdir "$owned"/{tools,home,mod,cache,gopath,tmp}
+          export HOME="$owned/home" GOMODCACHE="$owned/mod" GOCACHE="$owned/cache"
+          export GOPATH="$owned/gopath" GOTMPDIR="$owned/tmp"
+          unset GH_TOKEN GITHUB_TOKEN GORELEASER_KEY
+          git -c credential.helper= -c core.autocrlf=false clone --local --no-hardlinks "$GITHUB_WORKSPACE" "$owned/source"
+          cd "$owned/source"
+          git checkout --detach "$EXPECTED_HEAD"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          git remote remove origin
+          download() {
+            local url=$1 dest=$2 size=$3 hash=$4
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 180 --max-filesize "$size" --output "$dest" "$url"
+            test "$(wc -c < "$dest")" = "$size"
+            printf '%s  %s\n' "$hash" "$dest" | sha256sum --check --strict
+          }
+          tools="$owned/tools"
+          verify_tool() {
+            local file=$1 digest=$2
+            [[ "$file" == "$tools/"* && -f "$file" && ! -L "$file" && -O "$file" && -x "$file" ]]
+            [[ -d "$tools" && ! -L "$tools" && -O "$tools" ]]
+            test "$(realpath -- "$file")" = "$file"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum --check --strict
+          }
+          producer=https://github.com/goreleaser/goreleaser/releases/download/v2.20.7
+          download "$producer/checksums.txt" "$tools/goreleaser-checksums.txt" 5271 \
+            8eb18c440a5009e9c2c5961e1f227f482fe3e91e26e55665f2af6772beec40df
+          download "$producer/goreleaser_Linux_x86_64.tar.gz" "$tools/goreleaser.tar.gz" 29440235 \
+            64e922d54505a8ac65e01b8d494833092c28310c49f4601a41a9d5bc7cda8553
+          test "$(awk '$2=="goreleaser_Linux_x86_64.tar.gz" && NF==2 {print $1}' "$tools/goreleaser-checksums.txt")" = \
+            64e922d54505a8ac65e01b8d494833092c28310c49f4601a41a9d5bc7cda8553
+          timeout --kill-after=5s 30s tar -xOzf "$tools/goreleaser.tar.gz" goreleaser > "$tools/goreleaser"
+          test -s "$tools/goreleaser"
+          chmod 0500 "$tools/goreleaser"
+          extracted=$(sha256sum "$tools/goreleaser")
+          producer_sha=${extracted%% *}
+          readonly producer_sha
+          printf 'Verified GoReleaser extracted member SHA256: %s\n' "$producer_sha"
+          verify_tool "$tools/goreleaser" "$producer_sha"
+          "$tools/goreleaser" --version
+          verify_tool "$tools/goreleaser" "$producer_sha"
+          verifier=https://github.com/GoCodeAlone/workflow/releases/download/v0.104.0
+          download "$verifier/checksums.txt" "$tools/wfctl-checksums.txt" 1963 \
+            d07878bace2a7c50257f4ed6a0014300ce9590a104209cda0f2d932115a2b7e0
+          download "$verifier/wfctl-linux-amd64" "$tools/wfctl" 157022552 \
+            a0cb54574ef42b6beed88f2b70fb9cb01bd29f8579b0bb6e44b49d626051b8a4
+          test "$(awk '$2=="wfctl-linux-amd64" && NF==2 {print $1}' "$tools/wfctl-checksums.txt")" = \
+            a0cb54574ef42b6beed88f2b70fb9cb01bd29f8579b0bb6e44b49d626051b8a4
+          chmod 0500 "$tools/wfctl"
+          wfctl_sha=a0cb54574ef42b6beed88f2b70fb9cb01bd29f8579b0bb6e44b49d626051b8a4
+          readonly wfctl_sha tools
+          verify_tool "$tools/wfctl" "$wfctl_sha"
+          "$tools/wfctl" --version
+          verify_tool "$tools/wfctl" "$wfctl_sha"
+          legacy=https://github.com/GoCodeAlone/workflow/releases/download/v0.20.1
+          download "$legacy/checksums.txt" "$tools/prep-checksums.txt" 1468 \
+            eb834b07c378c7d41ed892bdf6dd2a948136644686a0225a04496e6939793522
+          download "$legacy/wfctl-linux-amd64" "$tools/wfctl-prep" 229965696 \
+            6b2e95aad70f6acc9ed9feccde955a4496515c95a83a463f6546a015660bd8b4
+          test "$(awk '$2=="wfctl-linux-amd64" && NF==2 {print $1}' "$tools/prep-checksums.txt")" = \
+            6b2e95aad70f6acc9ed9feccde955a4496515c95a83a463f6546a015660bd8b4
+          chmod 0500 "$tools/wfctl-prep"
+          prep_sha=6b2e95aad70f6acc9ed9feccde955a4496515c95a83a463f6546a015660bd8b4
+          readonly prep_sha
+          verify_tool "$tools/wfctl-prep" "$prep_sha"
+          "$tools/wfctl-prep" --version
+          verify_tool "$tools/wfctl-prep" "$prep_sha"
+          export WFCTL_PREPARE_BIN="$tools/wfctl-prep"
+          storage 10485760
+          # Use the existing producer configuration and its own source stamp,
+          # actual cross-compilation and archives. No synthetic tag or publish.
+          verify_tool "$tools/goreleaser" "$producer_sha"
+          verify_tool "$tools/wfctl-prep" "$prep_sha"
+          timeout --signal=TERM --kill-after=10s 30m "$tools/goreleaser" release --snapshot --clean --skip=publish --parallelism=2
+          verify_tool "$tools/wfctl-prep" "$prep_sha"
+          verify_tool "$tools/goreleaser" "$producer_sha"
+          git diff --exit-code -- go.mod go.sum
+          go mod verify
+          go clean -modcache
+          go clean -cache
+          storage 2097152
+          stage=required_files
+          trap 'rc=$?; printf "snapshot verification refused: %s (line %s)\n" "$stage" "$LINENO" >&2; exit "$rc"' ERR
+          set -E
+          id=workflow-plugin-payments
+          owned_file() {
+            local file=$1 cap=$2 bytes
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+            test "$(realpath -- "$file")" = "$(pwd -P)/$file"
+            bytes=$(wc -c < "$file")
+            [[ "$bytes" =~ ^[0-9]+$ && "$bytes" -le "$cap" ]]
+          }
+          for file in plugin.json plugin.contracts.json LICENSE dist/metadata.json dist/artifacts.json dist/checksums.txt; do
+            owned_file "$file" 1048576
+          done
+          stage=metadata_identity
+          version=$(jq -er '.version' dist/metadata.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-SNAPSHOT-[0-9a-f]{7,40}$ ]]
+          test "${version##*-}" = "$(git rev-parse --short HEAD)"
+          jq -e --arg id "$id" --arg sha "$EXPECTED_HEAD" --arg version "$version" '
+            .project_name == $id and .commit == $sha and .version == $version and
+            .runtime.goos == "linux" and .runtime.goarch == "amd64"
+          ' dist/metadata.json >/dev/null
+          stage=source_stamp
+          stamped=$(git show "$EXPECTED_BASE:plugin.json" | sed -e "s/\"version\": \".*\"/\"version\": \"$version\"/" -e "s#/releases/download/v[^/]*/#/releases/download/v$version/#g" | sha256sum)
+          actual=$(sha256sum plugin.json)
+          test "${stamped%% *}" = "${actual%% *}"
+          expected=$(git show "$EXPECTED_BASE:plugin.contracts.json" | sha256sum)
+          actual=$(sha256sum plugin.contracts.json)
+          test "${expected%% *}" = "${actual%% *}"
+          expected=$(git show "$EXPECTED_BASE:LICENSE" | sha256sum)
+          actual=$(sha256sum LICENSE)
+          test "${expected%% *}" = "${actual%% *}"
+          # Inventory is independently closed against the signed config, not
+          # against tar member names. The expected targets and flat member
+          # names/modes are declared; bytes are held local producer output.
+          stage=binary_inventory
+          rows=$(jq -er --arg id "$id" '
+            if type != "array" then error("expected artifact inventory array") else . end |
+            [.[] | select(.type == "Binary")] as $bins |
+            if ($bins | length) == 4 and
+              ([$bins[] | [.goos, .goarch] | join("/")] | sort) ==
+                ["darwin/amd64", "darwin/arm64", "linux/amd64", "linux/arm64"] and
+              ([$bins[].path] | unique | length) == 4 and
+              all($bins[]; .internal_type == 4 and .extra.ID == $id and
+                .name == $id and
+                (.path | type == "string" and test("^dist/[A-Za-z0-9._/-]+$") and
+                  (split("/") | all(.[]; . != "" and . != "." and . != ".."))) and
+                (.path | split("/") | last) == .name)
+            then $bins[] | [.path, .goos, .goarch, .name] | @tsv
+            else error("expected exactly four matching snapshot binaries") end
+          ' dist/artifacts.json)
+          mapfile -t binaries <<< "$rows"
+          test "${#binaries[@]}" -eq 4
+          mkdir "$owned/plan"
+          : > "$owned/plan/archives.ndjson"
+          : > "$owned/plan/metadata.ndjson"
+          : > "$owned/plan/names"
+          native=
+          stage=archive_inventory
+          for row in "${binaries[@]}"; do
+            IFS=$'\t' read -r binary os arch name <<< "$row"
+            archive_name="${id}-${os}-${arch}.tar.gz"
+            archive="dist/$archive_name"
+            owned_file "$binary" 268435456
+            owned_file "$archive" 1073741824
+            if [[ "$os/$arch" == linux/amd64 ]]; then native=$binary; fi
+            sum=$(sha256sum "$archive")
+            digest="${sum%% *}"
+            test "$(awk -v n="$archive_name" '$2==n && NF==2 {print $1}' dist/checksums.txt)" = "$digest"
+            jq -e --arg p "$archive" --arg n "$archive_name" --arg os "$os" --arg arch "$arch" '
+              [.[] | select(.type == "Archive" and .path == $p and .name == $n and .goos == $os and .goarch == $arch)] | length == 1
+            ' dist/artifacts.json >/dev/null
+            printf '%s\n' "$archive_name" >> "$owned/plan/names"
+            jq -cn --arg target "$os-$arch" --arg archive "$archive" \
+              --argjson bytes "$(wc -c < "$archive")" --arg digest "sha256:$digest" \
+              --arg name "$name" --arg binary "$binary" '
+              {target:$target,path:$archive,bytes:$bytes,sha256:$digest,members:[
+                {name:"plugin.json",path:"plugin.json",role:"source",mode:420},
+                {name:"plugin.contracts.json",path:"plugin.contracts.json",role:"source",mode:420},
+                {name:"LICENSE",path:"LICENSE",role:"source",mode:420},
+                {name:$name,path:$binary,role:"binary",mode:493}
+              ]}
+            ' >> "$owned/plan/archives.ndjson"
+          done
+          stage=checksum_inventory
+          jq -e '[.[] | select(.type == "Archive")] | length == 4' dist/artifacts.json >/dev/null
+          test "$(awk 'NF==2 {print $2}' dist/checksums.txt | LC_ALL=C sort)" = "$(LC_ALL=C sort "$owned/plan/names")"
+          test "$(wc -l < dist/checksums.txt)" = 4
+          stage=archive_plan
+          for file in dist/metadata.json dist/artifacts.json; do
+            sum=$(sha256sum "$file")
+            jq -cn --arg path "$file" --argjson bytes "$(wc -c < "$file")" --arg digest "sha256:${sum%% *}" \
+              '{path:$path,bytes:$bytes,sha256:$digest}' >> "$owned/plan/metadata.ndjson"
+          done
+          jq -cn --slurpfile archives "$owned/plan/archives.ndjson" --slurpfile metadata "$owned/plan/metadata.ndjson" \
+            '{schema:"workflow.release-archive-plan.v1",archives:$archives,metadata:$metadata}' > archive-plan.json
+          test -n "$native"
+          test -x "$native"
+          # v0.104.0 verify-capabilities validates numeric major.minor.patch
+          # before spawning the binary. GoReleaser's snapshot is prerelease-
+          # shaped; use only the documented CI sentinel in a separate copy,
+          # and independently require the exact actual runtime version from
+          # the verifier's success line. The archive source stays stamped.
+          stage=native_capability
+          capability_dir="$owned/capability-manifest"
+          mkdir "$capability_dir"
+          jq '.version = "0.0.0"' plugin.json > "$capability_dir/plugin.json"
+          jq -e --arg version "$version" --slurpfile original plugin.json '
+            .version == "0.0.0" and $original[0].version == $version and
+            (del(.version) == ($original[0] | del(.version)))
+          ' "$capability_dir/plugin.json" >/dev/null
+          native_abs=$(realpath -- "$native")
+          test "$native_abs" = "$owned/source/$native"
+          verify_tool "$tools/wfctl" "$wfctl_sha"
+          "$tools/wfctl" plugin verify-capabilities --binary "$native_abs" "$capability_dir" > "$owned/plan/capabilities.txt"
+          verify_tool "$tools/wfctl" "$wfctl_sha"
+          printf 'OK    %s %s (plugin.json: 0.0.0)\n' "$id" "$version" | cmp --silent - "$owned/plan/capabilities.txt"
+          actual=$(sha256sum plugin.json)
+          test "${stamped%% *}" = "${actual%% *}"
+          verify_tool "$tools/wfctl" "$wfctl_sha"
+          stage=archive_proof
+          timeout --kill-after=5s 130s "$tools/wfctl" plugin verify-release-archives --plan archive-plan.json . > "$owned/plan/report.json"
+          verify_tool "$tools/wfctl" "$wfctl_sha"
+          jq -e '. == {schema:"workflow.release-archive-proof.v1",archives:4,members:16,metadata:2}' "$owned/plan/report.json"
+          # Negative controls use the same actual archives; no fabricated
+          # payloads. A last-target mismatch must not emit a proof.
+          stage=negative_controls
+          expect_refusal() {
+            local rc=0
+            verify_tool "$tools/wfctl" "$wfctl_sha"
+            timeout --kill-after=5s 130s "$tools/wfctl" plugin verify-release-archives --plan bad-plan.json . \
+              > "$owned/plan/refused.json" 2> "$owned/plan/refused.err" || rc=$?
+            verify_tool "$tools/wfctl" "$wfctl_sha"
+            test "$rc" -eq 1
+            test ! -s "$owned/plan/refused.json"
+            grep -Fq 'release_archive_verification_refused' "$owned/plan/refused.err"
+          }
+          jq '.archives[3].members[0].mode=384' archive-plan.json > bad-plan.json
+          expect_refusal
+          jq '.metadata[0].sha256="sha256:0000000000000000000000000000000000000000000000000000000000000000"' archive-plan.json > bad-plan.json
+          expect_refusal
+          printf 'Snapshot source %s; version %s\n' "$EXPECTED_HEAD" "$version"
+          cat archive-plan.json "$owned/plan/report.json"
+          sha256sum dist/metadata.json dist/artifacts.json dist/checksums.txt plugin.json plugin.contracts.json LICENSE
+          echo 'Nonpublishing snapshot only; no signed tag, draft or release authority.'

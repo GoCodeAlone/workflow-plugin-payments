@@ -3,6 +3,8 @@ name: Historical host compatibility
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -16,14 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - tag: 'v0.53.0'
-            revision: '0533a855faef8b141b2206bc64bb6219b30e473d'
-            tree: '05712781675f73722e6762d5396a446791d1fa14'
-            fixture_tree: 'a62a33597907a4ff5cce0bc835d76e347d910eef'
           - tag: 'v0.57.2'
             revision: '38a8d4cbe73d5b3644fddddcdc4022883319e729'
             tree: '40336924b43fb8746332721e9993a9eae5468ebd'
-            fixture_tree: '989d15ab67665d5fbfae21c9a8b7250789a23b71'
+            fixture_tree: '433a0b3a4a9dd949b508a7d33e3bd3a5634d5182'
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -43,7 +41,7 @@ jobs:
           set -euo pipefail
           umask 077
           [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]]
-          [[ "$HOST_TAG" =~ ^v0[.](53[.]0|57[.]2)$ ]]
+          [[ "$HOST_TAG" == v0.57.2 ]]
           [[ "$HOST_REVISION" =~ ^[a-f0-9]{40}$ && "$HOST_TREE" =~ ^[a-f0-9]{40}$ && "$HOST_FIXTURE_TREE" =~ ^[a-f0-9]{40}$ ]]
           source_root=$(pwd -P)
           source_commit=$(git rev-parse HEAD)
@@ -118,13 +116,17 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$HOST_REVISION" ]]
           [[ "$(git rev-parse HEAD^{tree})" == "$HOST_TREE" ]]
           fixture="$source_root/testdata/compat/workflow-historical/payments_compat_local_test.go"
-          printf '%s  %s\n' 'c3114824e0ea51ca3b2b3e6ce27e48c7e47eb18afee1d46e5b60444b4676611a' "$fixture" | sha256sum --check --strict
+          printf '%s  %s\n' 'a1b5ce1ba80f446ec34df6894847a063c095ff15744c55831b03f04aebee2abc' "$fixture" | sha256sum --check --strict
           [[ ! -e plugin/external/payments_compat_local_test.go ]]
           cp "$fixture" plugin/external/payments_compat_local_test.go
-          git add plugin/external/payments_compat_local_test.go
+          engine_fixture="$source_root/testdata/compat/workflow-historical/payments_engine_compat_test.go"
+          printf '%s  %s\n' '694ffd13da74f0fcd0944a4da1a90b9753cb131fbaff9db852cad6fd4dc3f220' "$engine_fixture" | sha256sum --check --strict
+          [[ ! -e plugin/external/payments_engine_compat_test.go ]]
+          cp "$engine_fixture" plugin/external/payments_engine_compat_test.go
+          git add plugin/external/payments_compat_local_test.go plugin/external/payments_engine_compat_test.go
           [[ "$(git write-tree)" == "$HOST_FIXTURE_TREE" ]]
-          # Actual old manager subprocess and typed calls, not a manifest-only
-          # simulation. A failing engine-file-config case fails this PR job.
+          # Actual historical manager, typed calls, and default built-ins with
+          # an ordinary file-configured pipeline. Any failure fails the job.
           status=0
           go_env "$work/old" env \
             PAYMENTS_COMPAT_BINARY="$work/artifacts/workflow-plugin-payments" \
@@ -133,7 +135,7 @@ jobs:
             PAYMENTS_COMPAT_MANIFEST_SHA256="${manifest_hash%% *}" \
             timeout --signal=TERM --kill-after=5s 12m "$old_go" test \
               -mod=readonly -p=2 -count=1 -v -timeout=90s ./plugin/external \
-              -run '^TestPaymentsCrossVersionHost$' || status=$?
+              -run '^(TestPaymentsCrossVersionHost|TestPaymentsOrdinaryEngine)$' || status=$?
           git diff --exit-code HEAD -- go.mod go.sum
           [[ "$(git write-tree)" == "$HOST_FIXTURE_TREE" ]]
           go_env "$work/old" "$old_go" clean -modcache

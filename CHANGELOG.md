@@ -7,6 +7,12 @@ follow SemVer.
 ## [Unreleased]
 
 ### Changed
+- Correct the minimum supported Workflow engine from v0.53.0 to v0.57.2.
+  The older host rejects its own `_config_dir` field during strict-proto step
+  execution. The v0.57.2 host contains the fix and passes the real historical
+  plugin-manager and keyless fee-calculation qualification. Upgrade the engine
+  before using this plugin release. The wfctl CLI dispatch floor and the pinned
+  contract-validation and release-preparation tools are unchanged.
 - CI and release jobs verify the SHA-256 of each pinned wfctl binary.
   For local GoReleaser runs, set `WFCTL_PREPARE_BIN` to the absolute path of
   the executable [wfctl v0.20.1 release file](https://github.com/GoCodeAlone/workflow/releases/tag/v0.20.1)

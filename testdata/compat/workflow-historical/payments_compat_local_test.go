@@ -1,7 +1,7 @@
 //go:build linux
 
 // Temporary cross-version qualification fixture for exact immutable Workflow
-// v0.53.0 or v0.57.2 source. Not a product file or a substitute for a full engine test.
+// v0.57.2 source. Not a product file or a substitute for a full engine test.
 package external
 
 import (
@@ -29,9 +29,9 @@ import (
 const paymentsCompatName = "workflow-plugin-payments"
 const paymentsCompatVersion = "0.0.1"
 
-// The coordinator supplies externally observed exact artifact hashes. There is
+// PaymentsCompatCopy uses externally observed exact artifact hashes. There is
 // no fallback, executable search, download or plugin registration.
-func paymentsCompatCopy(t *testing.T, pathVar, hashVar, dest string, limit int64, mode os.FileMode) {
+func PaymentsCompatCopy(t *testing.T, pathVar, hashVar, dest string, limit int64, mode os.FileMode) {
 	t.Helper()
 	path, digest := os.Getenv(pathVar), os.Getenv(hashVar)
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(digest) {
@@ -80,8 +80,8 @@ func TestPaymentsCrossVersionHost(t *testing.T) {
 	}
 	bin := filepath.Join(dir, paymentsCompatName)
 	manifest := filepath.Join(dir, "plugin.json")
-	paymentsCompatCopy(t, "PAYMENTS_COMPAT_BINARY", "PAYMENTS_COMPAT_BINARY_SHA256", bin, 1<<30, 0o700)
-	paymentsCompatCopy(t, "PAYMENTS_COMPAT_MANIFEST", "PAYMENTS_COMPAT_MANIFEST_SHA256", manifest, 1<<20, 0o600)
+	PaymentsCompatCopy(t, "PAYMENTS_COMPAT_BINARY", "PAYMENTS_COMPAT_BINARY_SHA256", bin, 1<<30, 0o700)
+	PaymentsCompatCopy(t, "PAYMENTS_COMPAT_MANIFEST", "PAYMENTS_COMPAT_MANIFEST_SHA256", manifest, 1<<20, 0o600)
 	raw, err := os.ReadFile(manifest)
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +91,7 @@ func TestPaymentsCrossVersionHost(t *testing.T) {
 		Version          string `json:"version"`
 		MinEngineVersion string `json:"minEngineVersion"`
 	}
-	if err := json.Unmarshal(raw, &declared); err != nil || declared.Name != paymentsCompatName || declared.Version != paymentsCompatVersion || declared.MinEngineVersion != "0.53.0" {
+	if err := json.Unmarshal(raw, &declared); err != nil || declared.Name != paymentsCompatName || declared.Version != paymentsCompatVersion || declared.MinEngineVersion != "0.57.2" {
 		t.Fatal("wrong exact staged manifest identity or floor")
 	}
 	lock := func(digest string) {

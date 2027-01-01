@@ -1,0 +1,140 @@
+name: Historical host compatibility
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  historical-host:
+    name: Workflow ${{ matrix.tag }} real host
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: 'v0.53.0'
+            revision: '0533a855faef8b141b2206bc64bb6219b30e473d'
+            tree: '05712781675f73722e6762d5396a446791d1fa14'
+            fixture_tree: 'a62a33597907a4ff5cce0bc835d76e347d910eef'
+          - tag: 'v0.57.2'
+            revision: '38a8d4cbe73d5b3644fddddcdc4022883319e729'
+            tree: '40336924b43fb8746332721e9993a9eae5468ebd'
+            fixture_tree: '989d15ab67665d5fbfae21c9a8b7250789a23b71'
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Exercise the real historical host with the current plugin
+        shell: bash
+        env:
+          HOST_TAG: ${{ matrix.tag }}
+          HOST_REVISION: ${{ matrix.revision }}
+          HOST_TREE: ${{ matrix.tree }}
+          HOST_FIXTURE_TREE: ${{ matrix.fixture_tree }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]]
+          [[ "$HOST_TAG" =~ ^v0[.](53[.]0|57[.]2)$ ]]
+          [[ "$HOST_REVISION" =~ ^[a-f0-9]{40}$ && "$HOST_TREE" =~ ^[a-f0-9]{40}$ && "$HOST_FIXTURE_TREE" =~ ^[a-f0-9]{40}$ ]]
+          source_root=$(pwd -P)
+          source_commit=$(git rev-parse HEAD)
+          [[ "$source_commit" =~ ^[a-f0-9]{40}$ ]]
+          [[ -z "$(git status --porcelain)" ]]
+          current_go=$(command -v go)
+          [[ "$current_go" == /* && -x "$current_go" ]]
+          work=$(mktemp -d "$RUNNER_TEMP/payments-compat.XXXXXXXX")
+          mkdir "$work/artifacts" "$work/current" "$work/old"
+
+          # Empty process environment: public module proxy and checksum DB,
+          # no Git credential helper, ambient auth or toolchain substitution.
+          go_env() {
+            local root=$1; shift
+            env -i PATH=/usr/bin:/bin HOME="$root/home" TMPDIR="$root/tmp" \
+              GOCACHE="$root/cache" GOMODCACHE="$root/mod" GOPATH="$root/gopath" \
+              GOTOOLCHAIN=local GOWORK=off GOENV=off GOAUTH=off \
+              GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOVCS='*:off' \
+              GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+              CGO_ENABLED=0 GOMAXPROCS=2 "$@"
+          }
+          cleanup() {
+            local status=$?
+            trap - EXIT
+            cd "$work"
+            if [[ -d "$work/current/mod" ]]; then
+              go_env "$work/current" "$current_go" clean -modcache || :
+            fi
+            if [[ -x "$work/old/go/bin/go" && -d "$work/old/mod" ]]; then
+              go_env "$work/old" "$work/old/go/bin/go" clean -modcache || :
+            fi
+            rm -rf -- "$work" || exit 1
+            exit "$status"
+          }
+          trap cleanup EXIT
+          mkdir "$work/current"/{home,tmp,cache,mod,gopath}
+          [[ "$(go_env "$work/current" "$current_go" version)" == "go version go1.27.5 linux/amd64" ]]
+          printf 'Current plugin source %s\n' "$source_commit"
+          go_env "$work/current" "$current_go" build -mod=readonly -p=2 \
+            -ldflags='-s -w -X github.com/GoCodeAlone/workflow-plugin-payments/internal.Version=0.0.1' \
+            -o "$work/artifacts/workflow-plugin-payments" ./cmd/workflow-plugin-payments
+          git diff --exit-code -- go.mod go.sum plugin.json plugin.contracts.json
+          go_env "$work/current" "$current_go" version -m "$work/artifacts/workflow-plugin-payments" > "$work/artifacts/buildinfo"
+          grep -F "vcs.revision=$source_commit" "$work/artifacts/buildinfo"
+          grep -F 'vcs.modified=false' "$work/artifacts/buildinfo"
+          sed -e 's/"version": ".*"/"version": "0.0.1"/' \
+            -e 's#/releases/download/v[^/]*/#/releases/download/v0.0.1/#g' plugin.json > "$work/artifacts/plugin.json"
+          cp plugin.contracts.json "$work/artifacts/plugin.contracts.json"
+          binary_hash=$(sha256sum "$work/artifacts/workflow-plugin-payments")
+          manifest_hash=$(sha256sum "$work/artifacts/plugin.json")
+          sha256sum "$work/artifacts/plugin.contracts.json"
+          printf '%s\n%s\n' "$binary_hash" "$manifest_hash"
+          go_env "$work/current" "$current_go" clean -modcache
+          rm -rf -- "$work/current"
+
+          # Build the actual historical host package from each exact signed,
+          # immutable release source, not its manifest-only wfctl validator.
+          # Use the latest official patch of its declared Go 1.26 family.
+          cd "$work/old"
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            --max-filesize 100000000 https://go.dev/dl/go1.26.12.linux-amd64.tar.gz -o go12612.tar.gz
+          printf '%s  %s\n' '625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f' go12612.tar.gz | sha256sum --check --strict
+          tar --extract --gzip --file go12612.tar.gz
+          rm -- go12612.tar.gz
+          mkdir -p "$work/old"/{home,tmp,cache,mod,gopath}
+          old_go="$work/old/go/bin/go"
+          [[ "$(go_env "$work/old" "$old_go" version)" == "go version go1.26.12 linux/amd64" ]]
+          env -i PATH=/usr/bin:/bin HOME="$work/old/home" \
+            GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+            git -c credential.helper= clone --depth=1 --branch "$HOST_TAG" https://github.com/GoCodeAlone/workflow.git repo
+          cd repo
+          [[ "$(git rev-parse HEAD)" == "$HOST_REVISION" ]]
+          [[ "$(git rev-parse HEAD^{tree})" == "$HOST_TREE" ]]
+          fixture="$source_root/testdata/compat/workflow-historical/payments_compat_local_test.go"
+          printf '%s  %s\n' 'c3114824e0ea51ca3b2b3e6ce27e48c7e47eb18afee1d46e5b60444b4676611a' "$fixture" | sha256sum --check --strict
+          [[ ! -e plugin/external/payments_compat_local_test.go ]]
+          cp "$fixture" plugin/external/payments_compat_local_test.go
+          git add plugin/external/payments_compat_local_test.go
+          [[ "$(git write-tree)" == "$HOST_FIXTURE_TREE" ]]
+          # Actual old manager subprocess and typed calls, not a manifest-only
+          # simulation. A failing engine-file-config case fails this PR job.
+          status=0
+          go_env "$work/old" env \
+            PAYMENTS_COMPAT_BINARY="$work/artifacts/workflow-plugin-payments" \
+            PAYMENTS_COMPAT_BINARY_SHA256="${binary_hash%% *}" \
+            PAYMENTS_COMPAT_MANIFEST="$work/artifacts/plugin.json" \
+            PAYMENTS_COMPAT_MANIFEST_SHA256="${manifest_hash%% *}" \
+            timeout --signal=TERM --kill-after=5s 12m "$old_go" test \
+              -mod=readonly -p=2 -count=1 -v -timeout=90s ./plugin/external \
+              -run '^TestPaymentsCrossVersionHost$' || status=$?
+          git diff --exit-code HEAD -- go.mod go.sum
+          [[ "$(git write-tree)" == "$HOST_FIXTURE_TREE" ]]
+          go_env "$work/old" "$old_go" clean -modcache
+          exit "$status"

@@ -56,7 +56,7 @@ grep -Fxq "          $publish $tag_check --release-dir . ." "$release"
 grep -Fq 'bash scripts/goreleaser-prepare.sh {{ .Version }}' "$root/.goreleaser.yml"
 
 mkdir bin
-for tool in cp mv sed mktemp; do
+for tool in cp mv sed mktemp chmod; do
   ln -s "$(type -P "$tool")" "bin/$tool"
 done
 cat > bin/uname <<'STUB'
@@ -82,13 +82,18 @@ exit "$VALIDATOR_RC"
 STUB
 chmod +x bin/uname bin/shasum 'pinned validator'
 printf '%s\n' '{"version": "0.0.0"}' > original
+chmod 0644 original
+# Exercise the real private mktemp creation path even under a restrictive umask.
+umask 077
+file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 check() {
   local os=$1 arch=$2 digest=$3 rc=$4 path=$5 status=0
-  cp original plugin.json
+  cp -p original plugin.json
   rm -f plugin.json.orig calls
   env -i PATH="$tmp/bin" TMPDIR="$tmp" OS="$os" ARCH="$arch" DIGEST="$digest" VALIDATOR_RC="${6:-0}" \
     WFCTL_PREPARE_BIN="$path" /bin/bash "$root/scripts/goreleaser-prepare.sh" 1.2.3 || status=$?
   [[ "$status" == "$rc" ]]
+  [[ "$(file_mode plugin.json)" == 644 ]] || { echo 'public release metadata mode must be 0644' >&2; exit 1; }
   if [[ "$rc" == 1 ]]; then
     [[ ! -e calls && ! -e plugin.json.orig ]]
   else
@@ -115,5 +120,5 @@ check Linux riscv64 "$linux_x64" 1 "$validator"
 check Linux x86_64 "" 1 "$validator"
 ln -s "$validator" validator-link
 check Linux x86_64 "$linux_x64" 1 "$tmp/validator-link"
-chmod -x "$validator"
+chmod a-x "$validator"
 check Linux x86_64 "$linux_x64" 1 "$validator"

@@ -29,17 +29,22 @@ if [[ "${digest%% *}" != "$expected" ]]; then
   exit 1
 fi
 
-cp plugin.json plugin.json.orig
+cp -p plugin.json plugin.json.orig
 cleanup() { mv plugin.json.orig plugin.json; }
 trap cleanup ERR
 
-# Stamp version (use temp file to avoid .bak intermediates).
+# Stamp public release metadata, retaining its declared archive member mode.
+# mktemp is private at birth; set 0644 only after successful writing.
 tmp=$(mktemp)
-sed "s/\"version\": \".*\"/\"version\": \"${VERSION}\"/" plugin.json > "$tmp" && mv "$tmp" plugin.json
+sed "s/\"version\": \".*\"/\"version\": \"${VERSION}\"/" plugin.json > "$tmp"
+chmod 0644 "$tmp"
+mv "$tmp" plugin.json
 
 # Update download URLs.
 tmp=$(mktemp)
-sed "s|releases/download/v[^/]*/|releases/download/v${VERSION}/|g" plugin.json > "$tmp" && mv "$tmp" plugin.json
+sed "s|releases/download/v[^/]*/|releases/download/v${VERSION}/|g" plugin.json > "$tmp"
+chmod 0644 "$tmp"
+mv "$tmp" plugin.json
 
 # Validate stamped manifest against strict contracts.
 "$validator" plugin validate --file plugin.json --strict-contracts

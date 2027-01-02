@@ -135,7 +135,7 @@ jobs:
               rc=1
             fi
             if [[ "$rc" == 0 && "$qualified" == true ]]; then
-              printf 'PAYMENTS_REAL_RELEASE_TOOLS_AND_SENTINEL_PREPARE_OBSERVED_NO_TAG_NO_RELEASE\n'
+              printf 'PAYMENTS_REAL_RELEASE_TOOLS_AND_SOURCE_PREPARE_OBSERVED_NO_TAG_NO_RELEASE\n'
             fi
             exit "$rc"
           }
@@ -159,14 +159,20 @@ jobs:
           capture_version "$PUBLISH_BIN" publish
           legacy_version_status=0
           capture_version "$PREPARE_BIN" legacy || legacy_version_status=$?
-          # The committed version is the dev sentinel, not a new or
-          # existing release tag. No git tag or GoReleaser invocation.
-          version=$(jq -er '.version | select(.=="0.0.0")' "$scratch/plugin.before")
-          jq -e '(.downloads|type)=="array" and (.downloads|length)==4 and all(.downloads[]; (.url|type)=="string" and (.url|test("^https://github\\.com/GoCodeAlone/workflow-plugin-payments/releases/download/v[0-9]+\\.[0-9]+\\.[0-9]+/workflow-plugin-payments-(linux|darwin)-(amd64|arm64)\\.tar\\.gz$")))' "$scratch/plugin.before" >/dev/null
+          # The signed source declares the intended stable release version.
+          # This remains read-only: no tag or GoReleaser invocation.
+          version=$(jq -er '.version | strings | select(. != "0.0.0" and test("^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))' "$scratch/plugin.before")
+          jq -e --arg version "$version" '
+            (.downloads|type)=="array" and (.downloads|length)==4 and
+            ([.downloads[] | [.os,.arch]]|unique|length)==4 and
+            all(.downloads[];
+              (.os=="linux" or .os=="darwin") and (.arch=="amd64" or .arch=="arm64") and
+              .url == ("https://github.com/GoCodeAlone/workflow-plugin-payments/releases/download/v"+$version+"/workflow-plugin-payments-"+.os+"-"+.arch+".tar.gz"))
+          ' "$scratch/plugin.before" >/dev/null
           (
             cd "$work"
             timeout --kill-after=5s 60s "$PUBLISH_BIN" plugin validate-contract .
-            # Explicit sentinel string tests the read-only release-contract
+            # Exact source version tests the read-only release-contract
             # parser, not the existence or eligibility of a real release.
             timeout --kill-after=5s 60s "$PUBLISH_BIN" plugin validate-contract --for-publish --tag "v$version" .
           )
@@ -185,6 +191,7 @@ jobs:
           fi
           [[ -f "$work/plugin.json.orig" && ! -L "$work/plugin.json.orig" ]]
           cmp "$scratch/plugin.before" "$work/plugin.json.orig"
+          [[ "$(stat -c '%a' "$work/plugin.json")" == 644 ]]
           jq -e --arg version "$version" --slurpfile before "$scratch/plugin.before" '
             . == ($before[0] | .version=$version | .downloads |= map(.url |= sub("releases/download/v[^/]*/";"releases/download/v"+$version+"/")))
           ' "$work/plugin.json" >/dev/null
